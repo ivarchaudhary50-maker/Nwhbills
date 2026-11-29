@@ -6,7 +6,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Rabi Kapada Pasal - Cloud Billing v43.2</title>
+<title>Rabi Kapada Pasal - Cloud Billing v45</title>
 
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon.png">
@@ -148,10 +148,15 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
 .lc-baki.due{color:var(--red);}
 .lc-baki.ok{color:var(--green);}
 
-.suggestion-bar{ position: fixed; bottom: 0; left: 0; right: 0; background: #1a1f36; padding: 10px; border-top: 1px solid var(--border); display: none; gap: 8px; overflow-x: auto; z-index: 10000; scrollbar-width: none;}
+.suggestion-bar{ position: fixed; bottom: 0; left: 0; right: 0; background: #1a1f36; padding: 10px; border-top: 1px solid var(--border); display: none; gap: 8px; overflow-x: auto; z-index: 10000; scrollbar-width: none; flex-wrap:wrap;}
 .suggestion-bar::-webkit-scrollbar{display:none;}
 .s-btn{ white-space: nowrap; padding: 8px 14px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.22); border-radius: 8px; font-size: 0.82rem; cursor: pointer; color: #fff; font-weight: 600; display:flex; align-items:center; gap:6px;}
 .s-btn small{color:#a5b4fc;font-size:0.72rem;font-weight:500;}
+
+/* CATEGORY FILTER CHIPS FOR SUGGESTION BAR */
+.cat-filters { display:flex; gap:6px; margin-bottom:8px; width:100%; overflow-x:auto; }
+.cat-chip { padding:4px 10px; border-radius:15px; font-size:0.7rem; font-weight:700; background:rgba(255,255,255,0.1); color:#94a3b8; border:1px solid transparent; cursor:pointer; white-space:nowrap; }
+.cat-chip.active { background:var(--accent); color:#fff; border-color:#818cf8; }
 
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.5);backdrop-filter:blur(4px);z-index:300;display:none;align-items:center;justify-content:center;padding:14px;}
 .modal-overlay.open{display:flex;}
@@ -169,6 +174,14 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
 .pay-big{font-family:'Plus Jakarta Sans',sans-serif;font-size:1.6rem;font-weight:700;color:var(--red);text-align:center;padding:12px;background:#fff0f0;border-radius:10px;margin-bottom:14px;}
 .empty-state{text-align:center;padding:40px;color:var(--text3);}
 .empty-state .icon{font-size:2.5rem;margin-bottom:10px;}
+
+/* POKA ACCORDION STYLES */
+details.poka-card-wrapper { background:var(--surface); border:1px solid var(--border); border-radius:12px; overflow:hidden; box-shadow:0 4px 12px rgba(0,0,0,0.03); margin-bottom:10px; }
+details.poka-card-wrapper summary { background:var(--surface2); padding:10px 14px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; cursor:pointer; user-select:none; font-weight:800; font-size:0.95rem; color:var(--text); }
+details.poka-card-wrapper summary::-webkit-details-marker { display: none; }
+details.poka-card-wrapper summary:after { content: "▼"; font-size: 0.7rem; color: var(--text3); margin-left:8px; }
+details.poka-card-wrapper[open] summary:after { content: "▲"; }
+.poka-summary-content { display:flex; flex:1; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
 
 /* PIN LOCK SCREEN */
 #pw-screen{position:fixed;inset:0;background:var(--bg);z-index:9999;display:flex;align-items:center;justify-content:center;}
@@ -195,16 +208,6 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
 </style>
 </head>
 <body>
-
-<datalist id="inventory-list"></datalist>
-<datalist id="customer-list"></datalist>
-<datalist id="transport-list">
-  <option value="Kantipur Transport"></option>
-  <option value="Kamalamai Transport"></option>
-  <option value="Narayani Transport"></option>
-  <option value="Makwanpur Transport"></option>
-  <option value="Bagmati Transport"></option>
-</datalist>
 
 <!-- PIN LOCK SCREEN -->
 <div id="pw-screen">
@@ -236,7 +239,7 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
   </div>
 </div>
 
-<!-- SUGGESTION BAR -->
+<!-- SUGGESTION BAR WITH CATEGORY FILTERS -->
 <div id="suggestion-bar" class="suggestion-bar no-print"></div>
 
 <!-- CALENDAR POPUP -->
@@ -258,7 +261,7 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
     <div class="nav-logo">🏪</div>
     <div>
       <div class="nav-title">Rabi Kapada Pasal</div>
-      <div class="nav-sub" id="nav-sub">Cloud Billing System v43.2</div>
+      <div class="nav-sub" id="nav-sub">Cloud Billing System v45</div>
     </div>
   </div>
   <div class="nav-actions">
@@ -281,16 +284,16 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
 <div class="panel active" id="panel-invoice">
   <div class="inv-head">
     <div style="position:relative;z-index:1;">
-      <div contenteditable="true" class="biz-name" id="biz-name">Rabi Kapada Pasal</div>
-      <span contenteditable="true" class="biz-sub" id="biz-sub">Garment Wholesaler</span>
+      <div contenteditable="true" class="biz-name" id="biz-name" onblur="autoSaveState()">Rabi Kapada Pasal</div>
+      <span contenteditable="true" class="biz-sub" id="biz-sub" onblur="autoSaveState()">Garment Wholesaler</span>
     </div>
     <div class="inv-meta">
       <div class="inv-label">INVOICE</div>
       <div class="inv-num">#<span id="invoice-number">...</span></div>
       <div class="date-dual">
-        <input type="date" class="date-ad" id="current-date-ad" onchange="updateBSDate()">
+        <input type="date" class="date-ad" id="current-date-ad" onchange="updateBSDate(); autoSaveState();">
         <input type="text" id="bs-date-inp" class="bs-pill" readonly onclick="toggleNpCal()" placeholder="नेपाली मिति">
-        <input type="text" id="vat-bill-no" class="vat-pill" placeholder="🧾 VAT Bill No (Optional)" autocomplete="off">
+        <input type="text" id="vat-bill-no" class="vat-pill" placeholder="🧾 VAT Bill No (Optional)" autocomplete="off" oninput="autoSaveState()">
       </div>
     </div>
   </div>
@@ -307,11 +310,11 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
         <div id="search-results" class="search-results"></div>
       </div>
       <div class="inp-grid">
-        <input type="text" class="inp" id="customer-name" placeholder="Full Name" autocomplete="off" oninput="triggerCustomerAutoFill()">
-        <input type="text" class="inp" id="customer-phone" placeholder="Phone Number">
-        <input type="text" class="inp full" id="customer-address" placeholder="Address">
-        <input type="text" class="inp" id="transport-name" list="transport-list" placeholder="🚚 Transport (e.g. Kantipur)" autocomplete="off">
-        <input type="text" class="inp" id="bilti-no" placeholder="🎫 Bilti / LR No. (Optional)" autocomplete="off">
+        <input type="text" class="inp" id="customer-name" placeholder="Full Name" autocomplete="off" oninput="triggerCustomerAutoFill(); autoSaveState();">
+        <input type="text" class="inp" id="customer-phone" placeholder="Phone Number" oninput="autoSaveState()">
+        <input type="text" class="inp full" id="customer-address" placeholder="Address" oninput="autoSaveState()">
+        <input type="text" class="inp" id="transport-name" list="transport-list" placeholder="🚚 Transport (e.g. Kantipur)" autocomplete="off" oninput="autoSaveState()">
+        <input type="text" class="inp" id="bilti-no" placeholder="🎫 Bilti / LR No. (Optional)" autocomplete="off" oninput="autoSaveState()">
       </div>
     </div>
   </div>
@@ -354,18 +357,18 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
   <div class="totals-wrap">
     <div class="totals-box">
       <div class="t-row"><label><span class="L" data-k="Items Subtotal">Items Subtotal</span></label><span class="t-val" id="items-total">0</span></div>
-      <div class="t-row"><label>📦 <span class="L" data-k="Total Poka">Total Poka</span></label><input type="number" class="t-inp" id="total-poka" placeholder="0" min="0"></div>
-      <div class="t-row"><label><span class="L" data-k="Transport (+)">Transport (+)</span></label><input type="number" class="t-inp" id="transport-expense" placeholder="0" min="0" oninput="calc()"></div>
-      <div class="t-row"><label><span class="L" data-k="Discount (-)">Discount (-)</span></label><input type="number" class="t-inp" id="discount-amount" placeholder="0" min="0" oninput="calc()" style="color:var(--red);"></div>
+      <div class="t-row"><label>📦 <span class="L" data-k="Total Poka">Total Poka</span></label><input type="number" class="t-inp" id="total-poka" placeholder="0" min="0" oninput="autoSaveState()"></div>
+      <div class="t-row"><label><span class="L" data-k="Transport (+)">Transport (+)</span></label><input type="number" class="t-inp" id="transport-expense" placeholder="0" min="0" oninput="calc(); autoSaveState();"></div>
+      <div class="t-row"><label><span class="L" data-k="Discount (-)">Discount (-)</span></label><input type="number" class="t-inp" id="discount-amount" placeholder="0" min="0" oninput="calc(); autoSaveState();" style="color:var(--red);"></div>
       <div class="t-row" style="font-weight:600;"><label><span class="L" data-k="Today's Bill NRS">Today's Bill NRS</span></label><span class="t-val" id="current-bill">0</span></div>
-      <div class="t-row r-row"><label><span class="L" data-k="Purano Baki (+)">Purano Baki (+)</span></label><input type="number" class="t-inp" id="prev-balance" placeholder="0" min="0" oninput="calc()" style="color:#9a3412;"></div>
+      <div class="t-row r-row"><label><span class="L" data-k="Purano Baki (+)">Purano Baki (+)</span></label><input type="number" class="t-inp" id="prev-balance" placeholder="0" min="0" oninput="calc(); autoSaveState();" style="color:#9a3412;"></div>
       <div class="t-row grand"><label><span class="L" data-k="Jamma Total">Jamma Total</span></label><span class="t-val" id="grand-total">0</span></div>
       <div class="t-row g-row" style="align-items: flex-start;">
         <div style="display:flex; flex-direction:column; gap:3px;">
           <label><span class="L" data-k="Nagad Paid (-)">Nagad Paid (-)</span></label>
-          <input type="date" id="cash-paid-date" style="background:rgba(255,255,255,0.6); border:1px dashed #a7f3d0; border-radius:4px; padding:2px 4px; font-size:0.7rem; color:#065f46; outline:none; max-width: 110px;">
+          <input type="date" id="cash-paid-date" onchange="autoSaveState()" style="background:rgba(255,255,255,0.6); border:1px dashed #a7f3d0; border-radius:4px; padding:2px 4px; font-size:0.7rem; color:#065f46; outline:none; max-width: 110px;">
         </div>
-        <input type="number" class="t-inp" id="cash-paid" placeholder="0" min="0" oninput="calc()" style="color:#065f46; margin-top:2px;">
+        <input type="number" class="t-inp" id="cash-paid" placeholder="0" min="0" oninput="calc(); autoSaveState();" style="color:#065f46; margin-top:2px;">
       </div>
       <div class="t-row remaining"><label>🔴 <span class="L" data-k="Remaining Baki">Remaining Baki</span></label><span class="t-val" id="remaining-balance">0</span></div>
     </div>
@@ -387,14 +390,14 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
     <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
       <div class="card-title">📦 Packing Slips & Bundles</div>
       <div style="display:flex; align-items:center; gap: 8px; flex-wrap:wrap;">
-        <input type="text" class="inp" id="slip-customer" placeholder="Customer / Ref Name" autocomplete="off" style="width:155px; padding:6px 10px; font-size:0.82rem;">
-        <input type="text" class="inp" id="slip-transport" list="transport-list" placeholder="🚚 Transport" autocomplete="off" style="width:135px; padding:6px 10px; font-size:0.82rem;">
-        <input type="text" class="inp" id="slip-ref" placeholder="Slip #" style="width:85px; padding:6px 10px; font-size:0.82rem;">
-        <input type="date" class="inp" id="slip-date" style="width:125px; padding:6px 10px; font-size:0.82rem;">
-        <input type="text" class="inp" id="slip-vat" placeholder="VAT Bill #" style="width:100px; padding:6px 10px; font-size:0.82rem;">
+        <input type="text" class="inp" id="slip-customer" placeholder="Customer / Ref Name" autocomplete="off" style="width:155px; padding:6px 10px; font-size:0.82rem;" oninput="autoSaveState()">
+        <input type="text" class="inp" id="slip-transport" list="transport-list" placeholder="🚚 Transport" autocomplete="off" style="width:135px; padding:6px 10px; font-size:0.82rem;" oninput="autoSaveState()">
+        <input type="text" class="inp" id="slip-ref" placeholder="Slip #" style="width:85px; padding:6px 10px; font-size:0.82rem;" oninput="autoSaveState()">
+        <input type="date" class="inp" id="slip-date" style="width:125px; padding:6px 10px; font-size:0.82rem;" onchange="autoSaveState()">
+        <input type="text" class="inp" id="slip-vat" placeholder="VAT Bill #" style="width:100px; padding:6px 10px; font-size:0.82rem;" oninput="autoSaveState()">
       </div>
     </div>
-    <div class="card-body" id="poka-groups-container" style="background:var(--bg); padding:12px; display:flex; flex-direction:column; gap:16px;"></div>
+    <div class="card-body" id="poka-groups-container" style="background:var(--bg); padding:12px; display:flex; flex-direction:column; gap:10px;"></div>
     
     <div style="padding:15px; border-top:1px solid var(--border); display:flex; gap:10px; flex-wrap:wrap; justify-content:space-between; align-items:center; background:var(--surface2);">
         <button class="btn btn-ghost" onclick="addPokaGroup()">+ Add Bundle</button>
@@ -448,9 +451,15 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
     <div class="card-body">
       <div style="display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap;">
         <input type="text" class="inp" id="new-item-catalog-input" placeholder="Garment Description (e.g. Zipper Hoodie)" style="flex:2; min-width:160px;">
-        <input type="text" class="inp" id="new-item-code-input" placeholder="Code (e.g. ZH-01)" style="flex:1; min-width:90px;">
-        <input type="number" class="inp" id="new-item-rate-input" placeholder="Base Rate (NRS)" style="flex:1; min-width:110px;">
-        <button class="btn btn-primary" onclick="addItemToCatalogFromUI()">+ Save Item</button>
+        <input type="text" class="inp" id="new-item-code-input" placeholder="Code (e.g. ZH-01)" style="flex:1; min-width:80px;">
+        <select class="inp" id="new-item-cat-input" style="flex:1; min-width:100px;">
+            <option value="">No Tag</option>
+            <option value="Summer">☀️ Summer</option>
+            <option value="Winter">❄️ Winter</option>
+            <option value="Accessories">🧢 Accessories</option>
+        </select>
+        <input type="number" class="inp" id="new-item-rate-input" placeholder="Rate (NRS)" style="flex:1; min-width:100px;">
+        <button class="btn btn-primary" onclick="addItemToCatalogFromUI()">+ Save</button>
       </div>
       <div id="catalog-list-container" style="overflow-x:auto;"></div>
     </div>
@@ -537,7 +546,6 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
     <div class="modal-body" id="ls-modal-body" style="flex:1; overflow:auto; background:#e2e8f0; padding:12px;">
         <div id="ledger-statement-render" style="width:560px; min-width:560px; background:#ffffff; color:#1a1f36; padding:28px 24px; margin:0 auto; box-sizing:border-box; border-radius:6px; box-shadow:0 4px 15px rgba(0,0,0,0.08); font-family:'Plus Jakarta Sans', Arial, sans-serif;">
             
-            <!-- HEADER -->
             <div style="display:flex; justify-content:space-between; align-items:flex-start; border-bottom:2px solid #f1f5f9; padding-bottom:14px; margin-bottom:16px;">
                 <div>
                     <h2 style="margin:0; font-size:20px; font-weight:800; color:#1a1f36;">Rabi Kapada Pasal</h2>
@@ -549,7 +557,6 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
                 </div>
             </div>
 
-            <!-- CUSTOMER & SUMMARY STRIP -->
             <div style="background:#f8fafc; border:1px solid #e2e8f0; border-left:4px solid #4f46e5; border-radius:6px; padding:12px 14px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center;">
                 <div>
                     <p style="margin:0; font-size:9.5px; font-weight:700; color:#8892b0; text-transform:uppercase;">STATEMENT FOR:</p>
@@ -562,7 +569,6 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
                 </div>
             </div>
 
-            <!-- 3-COLUMN KPI TOTALS -->
             <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin-bottom:16px;">
                 <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:8px 10px;">
                     <div style="font-size:9.5px; font-weight:700; color:#64748b; text-transform:uppercase;">Total Billed (+)</div>
@@ -578,7 +584,6 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
                 </div>
             </div>
 
-            <!-- LEDGER TABLE -->
             <table style="width:100%; border-collapse:collapse; font-size:11.5px;">
                 <thead>
                     <tr style="background:#4f46e5; color:#ffffff;">
@@ -664,16 +669,16 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
   </div>
 </div>
 
-<!-- BARCODE / QR CAMERA MODAL -->
+<!-- BARCODE CAMERA MODAL -->
 <div class="modal-overlay" id="scanner-modal" style="z-index: 550;">
   <div class="modal" style="max-width:420px;">
     <div class="modal-header">
-      <div class="modal-title">📷 Scan Garment Barcode / QR</div>
+      <div class="modal-title">📷 Scan Garment Barcode</div>
       <button class="close-btn" onclick="closeBarcodeScanner()">✕</button>
     </div>
     <div class="modal-body" style="text-align:center;">
       <video id="scanner-video" playsinline muted></video>
-      <p id="scanner-status" style="font-size:0.8rem; color:var(--text2); margin-top:10px;">Point S23 Ultra camera at barcode or QR code...</p>
+      <p id="scanner-status" style="font-size:0.8rem; color:var(--text2); margin-top:10px;">Point camera at barcode. Fast-scan enabled.</p>
       <div style="display:flex; gap:8px; margin-top:12px;">
         <input type="text" class="inp" id="manual-barcode-inp" placeholder="Or type code manually..." style="flex:1;">
         <button class="btn btn-primary" onclick="handleScannedCode(document.getElementById('manual-barcode-inp').value)">Add</button>
