@@ -1,5 +1,5 @@
 // ============================================================
-// RABI KAPADA PASAL - CLOUD BILLING ENGINE (v45 ACCORDION & AUTOSAVE)
+// RABI KAPADA PASAL - CLOUD BILLING ENGINE (v45.1 LIGHTNING)
 // ============================================================
 
 function safeGetLocal(k) { try { return localStorage.getItem(k); } catch(e) { return null; } }
@@ -118,13 +118,12 @@ let _payKey = '', _payCust = '';
 let activeCatFilter = '';
 
 // ============================================================
-// AUTO-SAVE DRAFT RECOVERY (Protects against Chrome reloads)
+// AUTO-SAVE DRAFT RECOVERY
 // ============================================================
 const AUTOSAVE_KEY = 'nwh_autosave_draft_v45';
 let isRestoringDraft = false;
 
 function autoSaveState() {
-    // Don't auto-save if we are actively editing a historical bill, otherwise it mixes data
     if (editBillKey || isRestoringDraft) return;
     const draft = extractPendingBillData();
     if (draft.items.length > 0 || draft.customer || draft.billAmount > 0 || draft.pokaDetails.length > 0) {
@@ -179,9 +178,7 @@ function checkAndRestoreAutoSave() {
     }
 }
 
-function clearAutoSave() {
-    safeSetLocal(AUTOSAVE_KEY, '');
-}
+function clearAutoSave() { safeSetLocal(AUTOSAVE_KEY, ''); }
 
 // ============================================================
 // PIN LOCK
@@ -203,7 +200,7 @@ function unlockAppSession() {
     if (pw) pw.style.display = 'none';
     resetPinState();
     startFirebase();
-    setTimeout(checkAndRestoreAutoSave, 500); // Check drafts after unlock
+    setTimeout(checkAndRestoreAutoSave, 500); 
 }
 
 async function pinPress(num) {
@@ -241,6 +238,14 @@ function resetPinState() {
     const dot = document.getElementById('d' + i);
     if (dot) dot.classList.remove('filled');
   }
+}
+
+function debounce(func, delay = 300) {
+  let timeout;
+  return function(...args) {
+    clearTimeout(timeout);
+    timeout = setTimeout(() => func.apply(this, args), delay);
+  };
 }
 
 // ============================================================
@@ -310,7 +315,7 @@ async function processSyncQueue() {
 }
 
 // ============================================================
-// FIREBASE & INCREMENTAL RENDER
+// FIREBASE CONNECTION & LIGHTNING-FAST INCREMENTAL RENDER
 // ============================================================
 const fbConfig={
   apiKey:"AIzaSyAwKhnpjyS6sqIuwjmP3idhE3b7kftRy9w",
@@ -319,29 +324,33 @@ const fbConfig={
   projectId:"nwh-bills"
 };
 
+function forceRenderAll() {
+    allBills = Array.from(allBillsMap.values()).sort((a, b) => {
+        const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
+        if (dateCmp !== 0) return dateCmp;
+        return (parseInt(a.invoiceNum, 10) || 0) - (parseInt(b.invoiceNum, 10) || 0);
+    });
+    backfillLegacyOpeningBalances();
+    renderHistory();
+    renderLedger();
+    populateCustomerList();
+}
+
+function forceRenderPokas() {
+    allPokas = Array.from(allPokasMap.values()).sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).reverse();
+    renderPokaHistory();
+}
+
 let renderTimer = null;
 function scheduleRender() {
     if (renderTimer) clearTimeout(renderTimer);
-    renderTimer = setTimeout(() => {
-        allBills = Array.from(allBillsMap.values()).sort((a, b) => {
-            const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
-            if (dateCmp !== 0) return dateCmp;
-            return (parseInt(a.invoiceNum, 10) || 0) - (parseInt(b.invoiceNum, 10) || 0);
-        });
-        backfillLegacyOpeningBalances();
-        renderHistory();
-        renderLedger();
-        populateCustomerList();
-    }, 250); 
+    renderTimer = setTimeout(forceRenderAll, 250); 
 }
 
 let pokaTimer = null;
 function schedulePokaRender() {
     if (pokaTimer) clearTimeout(pokaTimer);
-    pokaTimer = setTimeout(() => {
-        allPokas = Array.from(allPokasMap.values()).sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).reverse();
-        renderPokaHistory();
-    }, 250);
+    pokaTimer = setTimeout(forceRenderPokas, 250);
 }
 
 function initFB(){
@@ -376,7 +385,7 @@ function injectUIDHelper() {
     }
 }
 
-function startDatabaseListeners() {
+async function startDatabaseListeners() {
     db.ref('.info/connected').on('value',s=>{
       if(s.val()===true){ fbReady=true; processSyncQueue(); }
       else { fbReady=false; updateSyncBadge(); }
@@ -394,6 +403,27 @@ function startDatabaseListeners() {
       } else { queueDatabaseWrite('nwh/nextInvoiceNumber', 'set', cloudNextInvoice); }
     });
 
+    // 1. GUARANTEED INITIAL LOAD: Fetch everything once to ensure no spinning loaders
+    try {
+        const custSnap = await db.ref('nwh/customers').once('value');
+        cloudCustomers = custSnap.val() || {};
+        
+        const billsSnap = await db.ref('nwh/bills').once('value');
+        const billsObj = billsSnap.val() || {};
+        Object.entries(billsObj).forEach(([k, b]) => allBillsMap.set(k, { key: k, ...b }));
+        
+        const pokasSnap = await db.ref('nwh/pokas').once('value');
+        const pokasObj = pokasSnap.val() || {};
+        Object.entries(pokasObj).forEach(([k, p]) => allPokasMap.set(k, { key: k, ...p }));
+        
+        // Force the UI to draw instantly now that data is loaded
+        forceRenderAll();
+        forceRenderPokas();
+    } catch(e) {
+        console.error("Initial load failed, falling back to live listeners", e);
+    }
+
+    // 2. LIGHTNING INCREMENTAL SYNC: Listen for live changes without redownloading
     const custRef = db.ref('nwh/customers');
     custRef.on('child_added', s => { cloudCustomers[s.key] = s.val(); scheduleRender(); });
     custRef.on('child_changed', s => { cloudCustomers[s.key] = s.val(); scheduleRender(); });
@@ -427,7 +457,7 @@ function startFirebase() {
 }
 
 // ============================================================
-// DETERMINISTIC CUSTOMER LEDGER & DIFFERENTIAL REWRITES
+// DIFFERENTIAL CUSTOMER LEDGER & FIFO RECONCILIATION
 // ============================================================
 function getCustomerBillsChronological(custName) {
     if (!custName || !Array.isArray(allBills)) return [];
@@ -581,7 +611,8 @@ function triggerCustomerAutoFill() {
         document.getElementById('customer-phone').value = cu.phone || '';
         document.getElementById('customer-address').value = cu.address || '';
         if (!editBillKey) {
-            document.getElementById('prev-balance').value = getCustomerTrueBalance(matchedKey);
+            const instantTrueBal = getCustomerTrueBalance(matchedKey);
+            document.getElementById('prev-balance').value = instantTrueBal;
             calc();
         }
     }
@@ -1051,7 +1082,6 @@ function handleScannedCode(rawCode, closeCamera = true) {
         if (rateToUse) emptyRow.querySelector('.rate').value = rateToUse;
         checkAndAutoFillRate(emptyRow.querySelector('.item-desc'));
     } else {
-        // If exact item exists in invoice, just increment Qty
         const existingRow = Array.from(document.querySelectorAll('#invoice-items tr')).find(
             r => r.querySelector('.item-desc').value.trim().toLowerCase() === descToUse.toLowerCase()
         );
@@ -1764,7 +1794,7 @@ function downloadElementAsPDF(targetElement, filename, callback) {
 }
 
 // ============================================================
-// COMMIT BILL TO DATABASE & BRUTAL DOM RESET
+// COMMIT BILL TO DATABASE & BRUTAL DOM RESET ON CLOSE
 // ============================================================
 function commitPendingBillToDatabase() {
     if (!pendingBill) return;
@@ -1862,4 +1892,658 @@ function confirmAndDownloadPDF() {
         closeModal('preview-modal');
         brutalResetAfterDownload();
     });
+}
+
+function deleteBill(key) {
+  const b = allBills.find(x => x.key === key);
+  if (!b) return;
+
+  if (confirm(`⚠️ Are you sure you want to delete Invoice #${b.invoiceNum} for ${b.customer}?`)) {
+    const custName = b.customer;
+    allBillsMap.delete(key);
+    allBills = allBills.filter(x => x.key !== key);
+    queueDatabaseWrite('nwh/bills/' + key, 'remove', null);
+    recalculateCustomerLedger(custName);
+    closeModal('bill-modal');
+    scheduleRender();
+  }
+}
+
+function deleteCustomer(name) {
+    if(!name) return;
+    if(confirm(`⚠️ Are you sure you want to delete customer "${name}" and all their bills?`)) {
+        const safePathName = name.replace(/[.#$\[\]]/g, ' ').trim();
+
+        queueDatabaseWrite('nwh/customers/' + safePathName, 'remove', null);
+
+        if (Array.isArray(allBills)) {
+            allBills.forEach(b => {
+                if(b && b.customer === name && b.key) {
+                    allBillsMap.delete(b.key);
+                    queueDatabaseWrite('nwh/bills/' + b.key, 'remove', null);
+                }
+            });
+        }
+
+        delete cloudCustomers[name];
+        allBills = allBills.filter(b => b.customer !== name);
+
+        closeModal('bill-modal');
+        scheduleRender();
+    }
+}
+
+function loadBillForEdit(key) {
+    const bill = allBills.find(b => b.key === key);
+    if (!bill) return;
+
+    editBillKey = bill.key;
+    editInvoiceNum = bill.invoiceNum;
+    editOriginalCustomer = bill.customer;
+
+    document.getElementById('customer-name').value = bill.customer || '';
+    document.getElementById('customer-phone').value = bill.phone || '';
+    document.getElementById('customer-address').value = bill.address || '';
+    if (document.getElementById('vat-bill-no')) document.getElementById('vat-bill-no').value = bill.vatBillNo || '';
+    if (document.getElementById('transport-name')) document.getElementById('transport-name').value = bill.transportName || '';
+    if (document.getElementById('bilti-no')) document.getElementById('bilti-no').value = bill.biltiNo || '';
+
+    document.getElementById('current-date-ad').value = bill.date || todayStr;
+    updateBSDate();
+    if (bill.cashPaidDate) document.getElementById('cash-paid-date').value = bill.cashPaidDate;
+
+    const itemsTbody = document.getElementById('invoice-items');
+    itemsTbody.innerHTML = '';
+    if (bill.items && bill.items.length > 0) {
+        bill.items.forEach(it => addRow(it.desc, it.qty, it.rate, it.code));
+    } else {
+        addRow();
+    }
+
+    const notesContainer = document.getElementById('notes-container');
+    if(notesContainer) {
+        notesContainer.innerHTML = '';
+        if (bill.billNotes && bill.billNotes.length > 0) {
+            bill.billNotes.forEach(n => addNoteRow(n.date, n.text));
+        } else { addNoteRow(); }
+    }
+
+    const pokaContainer = document.getElementById('poka-groups-container');
+    if(pokaContainer) {
+        pokaContainer.innerHTML = '';
+        if (bill.pokaDetails && bill.pokaDetails.length > 0) {
+            bill.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || ''));
+        }
+    }
+
+    document.getElementById('total-poka').value = bill.totalPoka || '';
+    document.getElementById('transport-expense').value = bill.transport || '';
+    document.getElementById('discount-amount').value = bill.discount || '';
+    document.getElementById('prev-balance').value = bill.prevBalance || '';
+
+    let editModalPaymentsSum = 0;
+    if (bill.payments && typeof bill.payments === 'object') {
+        Object.values(bill.payments).forEach(p => { if (p) editModalPaymentsSum += (parseFloat(p.amount) || 0); });
+    }
+    const initialCashPaid = Math.max(0, (parseFloat(bill.paid) || 0) - editModalPaymentsSum);
+    document.getElementById('cash-paid').value = initialCashPaid || '';
+
+    document.getElementById('invoice-number').innerText = bill.invoiceNum;
+    document.getElementById('tab-invoice').innerHTML = `🧾 <span style="color:var(--red);">Editing #${bill.invoiceNum}</span>`;
+
+    calc();
+    closeModal('bill-modal');
+    switchTab('invoice');
+}
+
+// ============================================================
+// PAYMENT AUDIT TRAIL & REVERSAL
+// ============================================================
+function reverseBillPayment(billKey, payId) {
+    const b = allBills.find(x => x.key === billKey);
+    if (!b || !b.payments || !b.payments[payId]) return;
+    const p = b.payments[payId];
+    const amt = parseFloat(p.amount) || 0;
+
+    if (!confirm(`Reverse payment of NRS ${amt.toLocaleString('en-IN')} (${p.date || ''})?`)) return;
+
+    b.paid = String(Math.max(0, (parseFloat(b.paid) || 0) - amt));
+    delete b.payments[payId];
+
+    queueDatabaseWrite(`nwh/bills/${billKey}/payments/${payId}`, 'remove', null);
+    queueDatabaseWrite(`nwh/bills/${billKey}/paid`, 'set', b.paid);
+
+    recalculateCustomerLedger(b.customer);
+    closeModal('bill-modal');
+    scheduleRender();
+}
+
+function showBillDetail(key){
+  const b=allBills.find(x=>x.key===key);if(!b) return;
+  document.getElementById('modal-title').innerText=`Invoice #${b.invoiceNum} — ${b.customer}`;
+
+  let iHtml='';
+  if(b.items&&b.items.length){
+    iHtml=`<div style="margin:12px 0;border:1px solid var(--border);border-radius:10px;overflow:hidden;"><table style="width:100%;border-collapse:collapse;font-size:.79rem;"><thead><tr style="background:var(--surface2);"><th style="padding:7px 10px;text-align:left;">Item</th><th style="padding:7px 10px;text-align:right;">Qty</th><th style="padding:7px 10px;text-align:right;">Rate</th><th style="padding:7px 10px;text-align:right;">Total</th></tr></thead><tbody>`;
+    b.items.forEach(it=>{iHtml+=`<tr style="border-top:1px solid var(--border)"><td style="padding:6px 10px">${escapeHtmlAttr(it.desc)}</td><td style="padding:6px 10px;text-align:right">${escapeHtmlAttr(it.qty)}</td><td style="padding:6px 10px;text-align:right">${escapeHtmlAttr(it.rate||'')}</td><td style="padding:6px 10px;text-align:right;font-weight:500">${parseInt(it.amount||0, 10).toLocaleString('en-IN')}</td></tr>`;});
+    iHtml+='</tbody></table></div>';
+  }
+
+  let payHistoryHtml = '';
+  if (b.payments && typeof b.payments === 'object' && Object.keys(b.payments).length > 0) {
+      payHistoryHtml = `<div class="sec-div">Recorded Payments</div>`;
+      Object.entries(b.payments).forEach(([pid, p]) => {
+          if (!p) return;
+          payHistoryHtml += `<div class="d-row" style="align-items:center;">
+              <span>${escapeHtmlAttr(p.date || '')} • <strong>${escapeHtmlAttr(p.mode || 'Cash')}</strong> ${p.note ? `(${escapeHtmlAttr(p.note)})` : ''}</span>
+              <span style="display:flex;align-items:center;gap:8px;">
+                  <strong style="color:var(--green);">NRS ${parseInt(p.amount||0,10).toLocaleString('en-IN')}</strong>
+                  <button class="btn btn-red btn-sm" onclick="reverseBillPayment('${key}','${escapeJsStr(pid)}')" title="Reverse Payment">↩️</button>
+              </span>
+          </div>`;
+      });
+  }
+
+  const baki=parseInt(b.remaining, 10)||0;
+
+  document.getElementById('modal-body').innerHTML=`
+    <div class="d-row"><span class="d-label">Date</span><span class="d-val">${escapeHtmlAttr(b.date)} / ${escapeHtmlAttr(b.dateBS||'')}</span></div>
+    ${b.vatBillNo ? `<div class="d-row"><span class="d-label" style="color:var(--accent);">VAT Bill #</span><span class="d-val" style="color:var(--accent);">${escapeHtmlAttr(b.vatBillNo)}</span></div>` : ''}
+    ${b.transportName ? `<div class="d-row"><span class="d-label">🚚 Transport</span><span class="d-val">${escapeHtmlAttr(b.transportName)} ${b.biltiNo ? `(Bilti: ${escapeHtmlAttr(b.biltiNo)})` : ''}</span></div>` : ''}
+    ${iHtml}
+    <div class="d-row"><span class="d-label">Bill Amount</span><span class="d-val">NRS ${parseInt(b.billAmount||0, 10).toLocaleString('en-IN')}</span></div>
+    <div class="d-row"><span class="d-label">Purano Baki</span><span class="d-val">NRS ${parseInt(b.prevBalance || 0, 10).toLocaleString('en-IN')}</span></div>
+    <div class="d-row"><span class="d-label">Paid</span><span class="d-val" style="color:var(--green)">NRS ${parseInt(b.paid||0, 10).toLocaleString('en-IN')}</span></div>
+    <div class="d-row"><span class="d-label" style="color:var(--red)">Remaining</span><span class="d-val" style="color:var(--red)">NRS ${baki.toLocaleString('en-IN')}</span></div>
+    ${payHistoryHtml}
+    <div style="display:flex; gap:8px; margin-top:16px; flex-wrap:wrap;">
+        <button class="btn btn-ghost" style="flex:1; justify-content:center; border-color:var(--accent); color:var(--accent);" onclick="loadBillForEdit('${key}')">✏️ Edit Bill</button>
+        ${baki>0?`<button class="btn btn-green" style="flex:1; justify-content:center;" onclick="openPayModal('${key}','${escapeJsStr(b.customer||'')}',${baki})">💰 Pay</button>`:''}
+        <button class="btn btn-ghost" style="flex:1; justify-content:center; border-color:var(--red); color:var(--red);" onclick="deleteBill('${key}')">🗑️ Delete Bill</button>
+    </div>
+  `;
+  document.getElementById('bill-modal').classList.add('open');
+}
+
+function showCustDetail(name){
+  const cu=cloudCustomers[name] || {};
+  const baki=getCustomerTrueBalance(name);
+  const safeName = escapeJsStr(name);
+
+  let custPaymentsHtml = '';
+  const custBills = getCustomerBillsChronological(name);
+  const recentPayments = [];
+  custBills.forEach(b => {
+      if (b.payments && typeof b.payments === 'object') {
+          Object.entries(b.payments).forEach(([pid, p]) => {
+              if (p) recentPayments.push({ billKey: b.key, invNum: b.invoiceNum, pid, ...p });
+          });
+      }
+  });
+
+  if (recentPayments.length > 0) {
+      custPaymentsHtml = `<div class="sec-div">Recent Ledger Payments</div>`;
+      recentPayments.slice(-5).reverse().forEach(p => {
+          custPaymentsHtml += `<div class="d-row" style="align-items:center;font-size:0.8rem;">
+              <span>${escapeHtmlAttr(p.date || '')} (${escapeHtmlAttr(p.mode || 'Cash')}) #${escapeHtmlAttr(p.invNum)}</span>
+              <span style="display:flex;align-items:center;gap:6px;">
+                  <strong style="color:var(--green);">NRS ${parseInt(p.amount||0,10).toLocaleString('en-IN')}</strong>
+                  <button class="btn btn-red btn-sm" onclick="reverseBillPayment('${p.billKey}','${escapeJsStr(p.pid)}')">↩️</button>
+              </span>
+          </div>`;
+      });
+  }
+
+  document.getElementById('modal-title').innerText=`👤 ${name}`;
+  document.getElementById('modal-body').innerHTML=`
+    <div class="d-row"><span class="d-label">📞 Phone</span><span class="d-val">${escapeHtmlAttr(cu.phone||'—')}</span></div>
+    <div class="d-row"><span class="d-label">📍 Address</span><span class="d-val">${escapeHtmlAttr(cu.address||'—')}</span></div>
+    <div class="d-row" style="font-size:.92rem;font-weight:700"><span class="d-label" style="color:${baki>0?'var(--red)':'var(--green)'}">🔴 Total Baki</span><span class="d-val" style="color:${baki>0?'var(--red)':'var(--green)'}">NRS ${baki.toLocaleString('en-IN')}</span></div>
+    ${custPaymentsHtml}
+    <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:12px; border-color:var(--accent); color:var(--accent);" onclick="showLedgerStatement('${safeName}')">📜 View Statement of Account</button>
+    <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:8px;" onclick="openLedgerAdjustmentModal('${safeName}')">⚖️ Adjust / Fix Legacy Baki</button>
+    ${baki>0?`<button class="btn btn-green" style="width:100%;justify-content:center;margin-top:8px;" onclick="payFromLedger('${safeName}',${baki})">💰 Record Payment (FIFO)</button>`:''}
+    <button class="btn btn-red" style="width:100%;justify-content:center;margin-top:8px;" onclick="deleteCustomer('${safeName}')">🗑️ Delete Customer</button>
+  `;
+  document.getElementById('bill-modal').classList.add('open');
+}
+
+// ============================================================
+// CHRONOLOGICAL STATEMENT OF ACCOUNT
+// ============================================================
+let _activeStatementCust = '';
+
+function refreshCurrentStatement() {
+    if (_activeStatementCust) showLedgerStatement(_activeStatementCust);
+}
+
+function formatDualDateCell(adDateStr) {
+    if (!adDateStr || adDateStr === '—') return '—';
+    const parts = adDateStr.split('-').map(Number);
+    if (parts.length === 3 && !isNaN(parts[0])) {
+        const bs = adToBS(parts[0], parts[1], parts[2]);
+        if (bs) {
+            return `<div style="font-weight:600;color:#1a1f36;">${escapeHtmlAttr(adDateStr)}</div><div style="font-size:10px;color:#64748b;font-family:'Tiro Devanagari Hindi',serif;">${bs.day} ${bs.monthName} ${bs.year}</div>`;
+        }
+    }
+    return escapeHtmlAttr(adDateStr);
+}
+
+function showLedgerStatement(custName) {
+    _activeStatementCust = custName;
+    document.getElementById('ls-cust-name').innerText = custName;
+    const cu = cloudCustomers[custName] || {};
+    let subInfo = [];
+    if (cu.address) subInfo.push(cu.address);
+    if (cu.phone) subInfo.push('📞 ' + cu.phone);
+    document.getElementById('ls-cust-sub').innerText = subInfo.join(' • ');
+
+    const rangeMode = document.getElementById('ls-range-filter') ? document.getElementById('ls-range-filter').value : 'all';
+    let cutoffDate = '';
+    let periodText = 'Period: All Time';
+
+    if (rangeMode === '30d') {
+        const d = new Date();
+        d.setDate(d.getDate() - 30);
+        cutoffDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        periodText = `From ${cutoffDate} to Today`;
+    } else if (rangeMode === 'month') {
+        const d = new Date();
+        cutoffDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+        periodText = `This Month (${cutoffDate} – Today)`;
+    }
+
+    const periodEl = document.getElementById('ls-period-label');
+    if (periodEl) periodEl.innerText = periodText;
+
+    const list = document.getElementById('ledger-statement-list');
+    if (!list) return;
+    list.innerHTML = '';
+
+    let events = [];
+    const custBills = getCustomerBillsChronological(custName);
+    const openingBal = getCustomerOpeningBalance(custName, custBills);
+
+    custBills.forEach((b, idx) => {
+        const billTotal = parseFloat(b.billAmount) || 0;
+        const totalPaidOnBill = parseFloat(b.paid) || 0;
+        const billInvSeq = parseInt(b.invoiceNum, 10) || (idx + 1);
+
+        let detailsLabel = `<strong>Invoice #${escapeHtmlAttr(b.invoiceNum || 'N/A')}</strong>`;
+        if (b.vatBillNo) detailsLabel += ` <span style="color:#7c3aed;font-size:10.5px;">(VAT: ${escapeHtmlAttr(b.vatBillNo)})</span>`;
+        if (b.transportName) detailsLabel += `<div style="font-size:10px;color:#64748b;">🚚 ${escapeHtmlAttr(b.transportName)}${b.biltiNo ? ' • Bilti: ' + escapeHtmlAttr(b.biltiNo) : ''}</div>`;
+
+        events.push({
+            date: b.date || '—',
+            seq: billInvSeq * 1000,
+            descHtml: detailsLabel,
+            debit: billTotal,
+            credit: 0
+        });
+
+        let modalPaymentsSum = 0;
+        if (b.payments && typeof b.payments === 'object') {
+            Object.values(b.payments).forEach((p, pIdx) => {
+                if (!p) return;
+                const amt = parseFloat(p.amount) || 0;
+                modalPaymentsSum += amt;
+                const pDate = p.date || b.date || '—';
+                const seqNum = (pDate === b.date)
+                    ? (billInvSeq * 1000 + 200 + pIdx)
+                    : (billInvSeq * 1000 + 500 + pIdx);
+
+                events.push({
+                    date: pDate,
+                    seq: seqNum,
+                    descHtml: `Payment Received <span style="color:#059669;font-weight:600;">(${escapeHtmlAttr(p.mode || 'Cash')})</span>${p.note ? `<div style="font-size:10px;color:#64748b;">${escapeHtmlAttr(p.note)}</div>` : ''}`,
+                    debit: 0,
+                    credit: amt
+                });
+            });
+        }
+
+        const initialPaid = Math.max(0, Math.round(totalPaidOnBill - modalPaymentsSum));
+        if (initialPaid > 0) {
+            events.push({
+                date: b.cashPaidDate || b.date || '—',
+                seq: billInvSeq * 1000 + 100,
+                descHtml: `Cash Paid on Bill #${escapeHtmlAttr(b.invoiceNum || '')}`,
+                debit: 0,
+                credit: initialPaid
+            });
+        }
+    });
+
+    events.sort((a, b) => {
+        const dateCmp = String(a.date).localeCompare(String(b.date));
+        if (dateCmp !== 0) return dateCmp;
+        return a.seq - b.seq;
+    });
+
+    let runningBal = openingBal;
+    const visibleEvents = [];
+
+    events.forEach(e => {
+        if (cutoffDate && e.date !== '—' && e.date < cutoffDate) {
+            runningBal += e.debit;
+            runningBal -= e.credit;
+        } else {
+            visibleEvents.push(e);
+        }
+    });
+
+    let totalDebit = 0;
+    let totalCredit = 0;
+
+    let listHtml = `<tr style="border-bottom:1px solid #e2e8f0; background:#f8fafc;">
+        <td style="padding:8px;">—</td>
+        <td style="padding:8px; font-weight:700; color:#4a5280;">${cutoffDate ? 'Balance Brought Forward (B/F)' : 'Opening Balance (Purano Baki)'}</td>
+        <td style="text-align:right; padding:8px;">${runningBal > 0 ? Math.round(runningBal).toLocaleString('en-IN') : '—'}</td>
+        <td style="text-align:right; padding:8px;">—</td>
+        <td style="text-align:right; font-weight:800; padding:8px; color:#1a1f36;">${Math.round(runningBal).toLocaleString('en-IN')}</td>
+    </tr>`;
+
+    visibleEvents.forEach((e, i) => {
+        runningBal += e.debit;
+        runningBal -= e.credit;
+        totalDebit += e.debit;
+        totalCredit += e.credit;
+        const rowBg = i % 2 === 1 ? '#fafbff' : '#ffffff';
+
+        listHtml += `<tr style="border-bottom:1px solid #f1f5f9; background:${rowBg};">
+            <td style="padding:8px; vertical-align:top;">${formatDualDateCell(e.date)}</td>
+            <td style="padding:8px; vertical-align:top;">${e.descHtml}</td>
+            <td style="text-align:right; padding:8px; vertical-align:top; font-weight:600; color:#1a1f36;">${e.debit > 0 ? Math.round(e.debit).toLocaleString('en-IN') : ''}</td>
+            <td style="text-align:right; padding:8px; vertical-align:top; color:#059669; font-weight:700;">${e.credit > 0 ? Math.round(e.credit).toLocaleString('en-IN') : ''}</td>
+            <td style="text-align:right; padding:8px; vertical-align:top; font-weight:800; color:${runningBal > 0 ? '#dc2626' : '#059669'};">${Math.round(runningBal).toLocaleString('en-IN')}</td>
+        </tr>`;
+    });
+
+    list.innerHTML = listHtml;
+
+    const netBal = Math.round(runningBal);
+    const closingEl = document.getElementById('ls-closing-bal');
+    if (closingEl) {
+        closingEl.innerText = `NRS ${netBal.toLocaleString('en-IN')}`;
+        closingEl.style.color = netBal > 0 ? '#dc2626' : '#059669';
+    }
+    if (document.getElementById('ls-sum-debit')) document.getElementById('ls-sum-debit').innerText = `NRS ${Math.round(totalDebit).toLocaleString('en-IN')}`;
+    if (document.getElementById('ls-sum-credit')) document.getElementById('ls-sum-credit').innerText = `NRS ${Math.round(totalCredit).toLocaleString('en-IN')}`;
+    if (document.getElementById('ls-sum-net')) document.getElementById('ls-sum-net').innerText = `NRS ${netBal.toLocaleString('en-IN')}`;
+
+    closeModal('bill-modal');
+    document.getElementById('ledger-statement-modal').classList.add('open');
+}
+
+function shareStatementWA() {
+    const custName = document.getElementById('ls-cust-name').innerText;
+    const cu = cloudCustomers[custName];
+    if(!cu || !cu.phone) { alert("No phone number found for this customer."); return; }
+    const baki = getCustomerTrueBalance(custName);
+    const msg = `🏪 *Rabi Kapada Pasal*\n\nNamaste *${custName}*,\nAccount Summary:\n🔴 *Total Due: NRS ${baki.toLocaleString('en-IN')}*`;
+    window.open('https://wa.me/'+cu.phone.replace(/\D/g,'')+'?text='+encodeURIComponent(msg),'_blank');
+}
+
+function downloadLedgerStatement() {
+    const targetElement = document.getElementById('ledger-statement-render');
+    const custName = document.getElementById('ls-cust-name').innerText || 'Customer';
+    const safeCust = custName.replace(/[^a-zA-Z0-9]/g, '_');
+    const btn = document.getElementById('ls-download-btn');
+    if (btn) btn.innerText = '⏳ Saving...';
+
+    downloadElementAsImage(targetElement, `Statement-${safeCust}.png`, () => {
+        if (btn) btn.innerText = '🖼️ Save PNG';
+    });
+}
+
+function shareStatementImageNative() {
+    const targetElement = document.getElementById('ledger-statement-render');
+    const custName = document.getElementById('ls-cust-name').innerText || 'Customer';
+    const safeCust = custName.replace(/[^a-zA-Z0-9]/g, '_');
+    const baki = getCustomerTrueBalance(custName);
+    shareElementAsImageNative(targetElement, `Statement-${safeCust}.png`, `📜 Statement of Account - ${custName} (Closing Due: NRS ${baki.toLocaleString('en-IN')})`);
+}
+
+function downloadLedgerStatementPDF() {
+    const targetElement = document.getElementById('ledger-statement-render');
+    const custName = document.getElementById('ls-cust-name').innerText || 'Customer';
+    const safeCust = custName.replace(/[^a-zA-Z0-9]/g, '_');
+    downloadElementAsPDF(targetElement, `Statement-${safeCust}.pdf`);
+}
+
+function payFromLedger(name, baki){
+  _payCust = name;
+  _payKey = '';
+
+  document.getElementById('pay-modal-title').innerText = `💰 Payment — ${name}`;
+  document.getElementById('pay-baki-display').innerText = `NRS ${Math.round(baki).toLocaleString('en-IN')}`;
+  document.getElementById('pay-amount-inp').value = '';
+  document.getElementById('pay-note-inp').value = '';
+  document.getElementById('pay-date-inp').value = todayStr;
+  if (document.getElementById('pay-mode-inp')) document.getElementById('pay-mode-inp').value = 'Cash';
+
+  closeModal('bill-modal');
+  document.getElementById('pay-modal').classList.add('open');
+}
+
+function openPayModal(key, cust, baki){
+  _payKey = key;
+  _payCust = cust;
+  document.getElementById('pay-modal-title').innerText = `💰 Payment — ${cust}`;
+  document.getElementById('pay-baki-display').innerText = `NRS ${Math.round(baki).toLocaleString('en-IN')}`;
+  document.getElementById('pay-amount-inp').value = '';
+  document.getElementById('pay-note-inp').value = '';
+  document.getElementById('pay-date-inp').value = todayStr;
+  if (document.getElementById('pay-mode-inp')) document.getElementById('pay-mode-inp').value = 'Cash';
+
+  closeModal('bill-modal');
+  document.getElementById('pay-modal').classList.add('open');
+}
+
+// ============================================================
+// TRUE MULTI-BILL FIFO PAYMENT ALLOCATION
+// ============================================================
+function applyPaymentToSingleBill(bill, allocAmt, payDate, payMode, note) {
+    const payId = generateOfflinePushKey(`nwh/bills/${bill.key}/payments`);
+    const newPaid = Math.round((parseFloat(bill.paid) || 0) + allocAmt);
+    const entry = { amount: Math.round(allocAmt), date: payDate, mode: payMode, note };
+
+    bill.paid = newPaid.toString();
+    if (!bill.payments || typeof bill.payments !== 'object') bill.payments = {};
+    bill.payments[payId] = entry;
+
+    queueDatabaseWrite(`nwh/bills/${bill.key}/paid`, 'set', newPaid.toString());
+    queueDatabaseWrite(`nwh/bills/${bill.key}/payments/${payId}`, 'set', entry);
+}
+
+function confirmPayment(){
+  const amount = parseFloat(document.getElementById('pay-amount-inp').value) || 0;
+  const note = document.getElementById('pay-note-inp').value.trim();
+  const payDate = document.getElementById('pay-date-inp').value || todayStr;
+  const payMode = document.getElementById('pay-mode-inp') ? document.getElementById('pay-mode-inp').value : 'Cash';
+
+  if(amount <= 0){ alert('Enter a valid amount'); return; }
+
+  const custBills = _payCust ? getCustomerBillsChronological(_payCust) : [];
+
+  if (_payKey) {
+      const specificBill = allBills.find(b => b.key === _payKey);
+      if (specificBill) {
+          const billOwnUnpaid = Math.max(0, (parseFloat(specificBill.billAmount) || 0) - (parseFloat(specificBill.paid) || 0));
+          const directAlloc = custBills.length > 1 && billOwnUnpaid > 0 ? Math.min(amount, billOwnUnpaid) : amount;
+          applyPaymentToSingleBill(specificBill, directAlloc, payDate, payMode, note);
+
+          let leftover = amount - directAlloc;
+          if (leftover > 0 && custBills.length > 1) {
+              for (const b of custBills) {
+                  if (b.key === specificBill.key || leftover <= 0) continue;
+                  const bUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
+                  if (bUnpaid > 0) {
+                      const spill = Math.min(leftover, bUnpaid);
+                      applyPaymentToSingleBill(b, spill, payDate, payMode, note);
+                      leftover -= spill;
+                  }
+              }
+              if (leftover > 0) {
+                  const latest = custBills[custBills.length - 1];
+                  applyPaymentToSingleBill(latest, leftover, payDate, payMode, note);
+              }
+          }
+      }
+  } else if (custBills.length > 0) {
+      let remainingToAllocate = amount;
+      for (const b of custBills) {
+          if (remainingToAllocate <= 0) break;
+          const bOwnUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
+          if (bOwnUnpaid > 0) {
+              const alloc = Math.min(remainingToAllocate, bOwnUnpaid);
+              applyPaymentToSingleBill(b, alloc, payDate, payMode, note);
+              remainingToAllocate -= alloc;
+          }
+      }
+      if (remainingToAllocate > 0) {
+          const latestBill = custBills[custBills.length - 1];
+          applyPaymentToSingleBill(latestBill, remainingToAllocate, payDate, payMode, note);
+      }
+  }
+
+  let finalBal = 0;
+  if (_payCust) {
+      if (custBills.length > 0) {
+          finalBal = recalculateCustomerLedger(_payCust);
+      } else {
+          const currentCustBal = getCustomerTrueBalance(_payCust);
+          finalBal = Math.max(0, Math.round(currentCustBal - amount));
+          if (!cloudCustomers[_payCust]) cloudCustomers[_payCust] = {};
+          cloudCustomers[_payCust].balance = finalBal.toString();
+          cloudCustomers[_payCust].openingBalance = finalBal.toString();
+          queueDatabaseWrite('nwh/customers/' + _payCust, 'set', cloudCustomers[_payCust]);
+      }
+
+      document.getElementById('rec-date').innerText = payDate;
+      document.getElementById('rec-cust').innerText = _payCust;
+      if (document.getElementById('rec-mode')) document.getElementById('rec-mode').innerText = payMode;
+      document.getElementById('rec-amt').innerText = Math.round(amount).toLocaleString('en-IN');
+      document.getElementById('rec-baki').innerText = Math.round(finalBal).toLocaleString('en-IN');
+      document.getElementById('rec-note').innerText = note || '—';
+  }
+
+  closeModal('pay-modal');
+  document.getElementById('receipt-modal').classList.add('open');
+  scheduleRender();
+}
+
+function shareReceiptWA() {
+    const amt = document.getElementById('rec-amt').innerText;
+    const baki = document.getElementById('rec-baki').innerText;
+    const mode = document.getElementById('rec-mode') ? document.getElementById('rec-mode').innerText : 'Cash';
+    const note = document.getElementById('rec-note').innerText;
+    let msg = `🏪 *Rabi Kapada Pasal*\n✅ Payment Received: *NRS ${amt}* (${mode})\n🔴 Remaining Baki: *NRS ${baki}*`;
+    if(note !== '—') msg += `\n📝 Note: ${note}`;
+
+    const phone = cloudCustomers[_payCust]?.phone || '';
+    window.open('https://wa.me/'+phone.replace(/\D/g,'')+'?text='+encodeURIComponent(msg),'_blank');
+}
+
+function shareReceiptImageNative() {
+    const targetElement = document.getElementById('thermal-receipt');
+    const safeCustName = (_payCust || 'Customer').replace(/[^a-zA-Z0-9]/g, '_');
+    const amt = document.getElementById('rec-amt').innerText;
+    shareElementAsImageNative(targetElement, `Receipt-${safeCustName}.png`, `✅ Payment Receipt: NRS ${amt} - ${_payCust}`);
+}
+
+function downloadReceiptImage() {
+    const targetElement = document.getElementById('thermal-receipt');
+    const btn = document.querySelector('#receipt-modal .btn-primary');
+    if (btn) btn.innerText = '⏳ Saving...';
+
+    const safeCustName = (_payCust || 'Customer').replace(/[^a-zA-Z0-9]/g, '_');
+    downloadElementAsImage(targetElement, `Receipt-${safeCustName}.png`, () => {
+        if (btn) btn.innerText = '🖼️ Save PNG';
+    });
+}
+
+function closeModal(id){document.getElementById(id).classList.remove('open');}
+
+// ============================================================
+// DOM VIRTUALIZATION FOR HISTORY & LEDGER
+// ============================================================
+function renderHistory(){
+  const c = document.getElementById('history-container');
+  if(!c) return;
+  if(!allBills || !allBills.length) { c.innerHTML=`<div class="empty-state">No bills yet</div>`; return; }
+
+  const frag = document.createDocumentFragment();
+  const table = document.createElement('table');
+  table.className = 'h-table';
+  table.innerHTML = `<thead><tr><th>#</th><th>Customer</th><th>Bill</th><th>Paid</th><th>Baki</th></tr></thead>`;
+  const tbody = document.createElement('tbody');
+
+  for (let i = allBills.length - 1; i >= 0; i--) {
+      const b = allBills[i];
+      const baki = parseInt(b.remaining, 10) || 0;
+      const tr = document.createElement('tr');
+      tr.onclick = () => showBillDetail(b.key);
+      tr.innerHTML = `
+        <td><span style="font-weight:700;color:var(--accent)">#${escapeHtmlAttr(b.invoiceNum)}</span><br><span style="font-size:10px">${escapeHtmlAttr(b.date)}</span></td>
+        <td><strong>${escapeHtmlAttr(b.customer)}</strong>${b.transportName ? `<br><span style="font-size:10px;color:var(--text3);">🚚 ${escapeHtmlAttr(b.transportName)}</span>` : ''}</td>
+        <td>NRS ${parseInt(b.billAmount || 0, 10).toLocaleString('en-IN')}</td>
+        <td style="color:var(--green)">${parseInt(b.paid || 0, 10).toLocaleString('en-IN')}</td>
+        <td><span class="badge ${baki>0?'b-red':'b-green'}">${baki.toLocaleString('en-IN')}</span></td>
+      `;
+      tbody.appendChild(tr);
+  }
+  
+  table.appendChild(tbody);
+  frag.appendChild(table);
+  c.innerHTML = '';
+  c.appendChild(frag);
+}
+
+function renderLedger(resetLimit = false){
+  const c = document.getElementById('ledger-container');
+  if(!c) return;
+
+  const allCustNames = new Set(Object.keys(cloudCustomers || {}));
+  if (Array.isArray(allBills)) {
+      allBills.forEach(b => { if (b && b.customer) allCustNames.add(b.customer); });
+  }
+
+  if(!allCustNames.size) { c.innerHTML=`<div class="empty-state">No customers yet</div>`; return; }
+
+  let totalMarketBaki = 0;
+  const frag = document.createDocumentFragment();
+  
+  Array.from(allCustNames).sort().forEach(name => {
+    const cu = cloudCustomers[name] || {};
+    const baki = getCustomerTrueBalance(name);
+    if (baki > 0) totalMarketBaki += baki;
+    const safeName = escapeJsStr(name);
+    const attrName = escapeHtmlAttr(name);
+    
+    const div = document.createElement('div');
+    div.className = 'ledger-card';
+    div.onclick = () => showCustDetail(safeName);
+    div.innerHTML = `<div style="flex:1; pointer-events:none;"><div class="lc-name">${attrName}</div><div class="lc-phone" style="margin-top:2px;">${escapeHtmlAttr(cu.phone||'—')}</div></div><div style="text-align:right; pointer-events:none;"><div class="lc-baki ${baki>0?'due':'ok'}">NRS ${Math.round(baki).toLocaleString('en-IN')}</div><span class="badge ${baki>0?'b-red':'b-green'}">${baki>0?'Due':'Cleared'}</span></div>`;
+    frag.appendChild(div);
+  });
+  
+  c.innerHTML = '';
+  c.appendChild(frag);
+
+  const totalBadge = document.getElementById('ledger-total-badge');
+  if (totalBadge) {
+      totalBadge.innerText = `Total Due: NRS ${Math.round(totalMarketBaki).toLocaleString('en-IN')}`;
+  }
+}
+
+// ============================================================
+// SERVICE WORKER REGISTRATION
+// ============================================================
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch((err) => {
+      console.warn('ServiceWorker registration failed:', err);
+    });
+  });
 }
