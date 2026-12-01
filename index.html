@@ -6,7 +6,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Rabi Kapada Pasal - Cloud Billing v45</title>
+<title>Rabi Kapada Pasal - Cloud Billing v45.3</title>
 
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon.png">
@@ -160,10 +160,12 @@ body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--bg);color:var(-
 
 .modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.5);backdrop-filter:blur(4px);z-index:300;display:none;align-items:center;justify-content:center;padding:14px;}
 .modal-overlay.open{display:flex;}
-.modal{background:var(--surface);border-radius:16px;border:1.5px solid var(--border);box-shadow:0 20px 60px rgba(0,0,0,.25);max-width:560px;width:100%;max-height:88vh;overflow-y:auto;}
-.modal-header{padding:16px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;background:var(--surface);z-index:1;border-radius:16px 16px 0 0;}
+.modal{background:var(--surface);border-radius:16px;border:1.5px solid var(--border);box-shadow:0 20px 60px rgba(0,0,0,.25);max-width:560px;width:100%;max-height:88vh;display:flex;flex-direction:column;}
+.modal-header{padding:16px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;background:var(--surface);z-index:1;border-radius:16px 16px 0 0;flex-shrink:0;}
 .modal-title{font-size:.92rem;font-weight:700;}
-.modal-body{padding:18px 20px;}
+.modal-body{padding:18px 20px;overflow-y:auto;flex:1;}
+.modal-footer{padding:15px 20px;background:var(--surface);border-top:1px solid var(--border);border-radius:0 0 16px 16px;flex-shrink:0;}
+
 .close-btn{background:none;border:none;cursor:pointer;color:var(--text3);font-size:18px;}
 .d-row{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--border);font-size:.84rem;}
 .d-label{color:var(--text2);}
@@ -261,7 +263,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
     <div class="nav-logo">🏪</div>
     <div>
       <div class="nav-title">Rabi Kapada Pasal</div>
-      <div class="nav-sub" id="nav-sub">Cloud Billing System v45</div>
+      <div class="nav-sub" id="nav-sub">Cloud Billing System v45.3</div>
     </div>
   </div>
   <div class="nav-actions">
@@ -520,7 +522,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
             <p style="margin:0; font-size:11px; opacity:0.8;">Thank you for your business!</p>
         </div>
       </div>
-      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <div class="modal-footer" style="padding:0; border-top:none; display:flex; gap:8px; flex-wrap:wrap;">
           <button class="btn btn-wa" style="flex:1; justify-content:center;" onclick="shareReceiptWA()">💬 WA Text</button>
           <button class="btn btn-green" style="flex:1; justify-content:center;" onclick="shareReceiptImageNative()">📤 Share Img</button>
           <button class="btn btn-primary" style="flex:1; justify-content:center;" onclick="downloadReceiptImage()">🖼️ Save PNG</button>
@@ -530,7 +532,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
 </div>
 
 <div class="modal-overlay" id="ledger-statement-modal" style="z-index: 350;">
-  <div class="modal" style="max-width:640px; width:96%; height:92vh; display:flex; flex-direction:column; padding:0; overflow:hidden;">
+  <div class="modal" style="max-width:640px;">
     <div class="modal-header" style="flex-wrap:wrap; gap:8px;">
         <div class="modal-title" id="ls-title">📜 Statement of Account</div>
         <div style="display:flex; align-items:center; gap:6px; margin-left:auto;">
@@ -543,7 +545,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
         </div>
     </div>
 
-    <div class="modal-body" id="ls-modal-body" style="flex:1; overflow:auto; background:#e2e8f0; padding:12px;">
+    <div class="modal-body" id="ls-modal-body" style="background:#e2e8f0; padding:12px;">
         <div id="ledger-statement-render" style="width:560px; min-width:560px; background:#ffffff; color:#1a1f36; padding:28px 24px; margin:0 auto; box-sizing:border-box; border-radius:6px; box-shadow:0 4px 15px rgba(0,0,0,0.08); font-family:'Plus Jakarta Sans', Arial, sans-serif;">
             
             <div style="display:flex; justify-content:space-between; align-items:flex-start; border-bottom:2px solid #f1f5f9; padding-bottom:14px; margin-bottom:16px;">
@@ -604,7 +606,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
         </div>
     </div>
 
-    <div style="padding:12px 16px; border-top:1px solid var(--border); display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; background:var(--surface);">
+    <div class="modal-footer" style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
         <button class="btn btn-ghost btn-sm" onclick="closeModal('ledger-statement-modal')">Close</button>
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button class="btn btn-wa btn-sm" onclick="shareStatementWA()">💬 WA Text</button>
@@ -617,13 +619,13 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
 </div>
 
 <div class="modal-overlay" id="preview-modal" style="z-index: 300;">
-  <div class="modal" style="max-width:900px; width:95%; height:92vh; display:flex; flex-direction:column; padding:0; overflow:hidden;">
-    <div class="modal-header" style="border-radius:16px 16px 0 0;">
+  <div class="modal" style="max-width:900px; width:95%; height:92vh;">
+    <div class="modal-header">
         <div class="modal-title">👀 Preview & Sign Bill</div>
         <button class="close-btn" onclick="closeModal('preview-modal')">✕</button>
     </div>
-    <div class="modal-body responsive-preview-container" id="preview-body" style="flex:1; padding:0;"></div>
-    <div style="padding:15px 20px; background:var(--surface); border-top:1px solid var(--border); display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; border-radius:0 0 16px 16px;">
+    <div class="modal-body responsive-preview-container" id="preview-body" style="padding:0;"></div>
+    <div class="modal-footer" style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
         <button class="btn btn-ghost" onclick="clearSignature()">🧹 Clear Signature</button>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button class="btn btn-ghost" onclick="closeModal('preview-modal')">Cancel</button>
@@ -654,13 +656,13 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
 </div>
 
 <div class="modal-overlay" id="slip-modal" style="z-index: 300;">
-  <div class="modal" style="max-width:900px; width:95%; height:92vh; display:flex; flex-direction:column; padding:0; overflow:hidden;">
-    <div class="modal-header" style="border-radius:16px 16px 0 0;">
+  <div class="modal" style="max-width:900px; width:95%; height:92vh;">
+    <div class="modal-header">
         <div class="modal-title">📦 Preview Standalone Packing Slip</div>
         <button class="close-btn" onclick="closeModal('slip-modal')">✕</button>
     </div>
-    <div class="modal-body responsive-preview-container" id="slip-body" style="flex:1; padding:0;"></div>
-    <div style="padding:15px 20px; background:var(--surface); border-top:1px solid var(--border); display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; border-radius:0 0 16px 16px;">
+    <div class="modal-body responsive-preview-container" id="slip-body" style="padding:0;"></div>
+    <div class="modal-footer" style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
         <button class="btn btn-ghost" onclick="closeModal('slip-modal')">Cancel</button>
         <button class="btn btn-green" onclick="shareSlipOnlyNative()">📤 Share WA Img</button>
         <button class="btn btn-ghost" onclick="downloadSlipOnlyPDF()">📄 Download PDF</button>
