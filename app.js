@@ -633,6 +633,7 @@ function triggerCustomerAutoFill() {
     }
 }
 
+// FULLY REPLACED CONTACT PICKER FUNCTION
 async function pickPhoneContact() {
     if ('contacts' in navigator && 'ContactsManager' in window) {
         try {
@@ -640,14 +641,33 @@ async function pickPhoneContact() {
             const contacts = await navigator.contacts.select(props, { multiple: false });
             if (contacts.length > 0) {
                 const contact = contacts[0];
-                document.getElementById('customer-name').value = contact.name ? contact.name[0] : '';
-                let phone = contact.tel && contact.tel.length > 0 ? contact.tel[0] : '';
-                document.getElementById('customer-phone').value = phone.replace(/[^0-9+]/g, '');
+                const cName = contact.name ? contact.name[0] : '';
+                const cPhone = contact.tel && contact.tel.length > 0 ? contact.tel[0].replace(/[^0-9+]/g, '') : '';
+                
+                document.getElementById('customer-name').value = cName;
+                document.getElementById('customer-phone').value = cPhone;
                 triggerCustomerAutoFill();
+                
+                // Automatically save the imported contact to Firebase cloud
+                if (cName) {
+                    const safeName = cName.replace(/[.#$\[\]]/g, ' ').trim();
+                    if(!cloudCustomers[safeName]) cloudCustomers[safeName] = { balance: "0", openingBalance: "0" };
+                    cloudCustomers[safeName].phone = cPhone;
+                    queueDatabaseWrite('nwh/customers/' + safeName, 'set', cloudCustomers[safeName]);
+                    populateCustomerList();
+                    
+                    // Briefly update the search bar to show success
+                    const searchBox = document.getElementById('db-search');
+                    if (searchBox) {
+                        searchBox.placeholder = `✅ ${cName} saved to cloud!`;
+                        setTimeout(() => searchBox.placeholder = "🔍 Search cloud database...", 3000);
+                    }
+                }
+                
                 autoSaveState();
             }
         } catch (ex) {
-            alert("Contact picker cancelled or failed.");
+            // User cancelled the picker
         }
     } else {
         alert("Contact Picker API is not supported on this device/browser.");
