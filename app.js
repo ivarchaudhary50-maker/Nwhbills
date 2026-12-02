@@ -273,6 +273,11 @@ let isSyncing = false;
 let syncQueue = JSON.parse(safeGetLocal('nwh_sync_queue') || '[]');
 let queueSeq = 0;
 
+// Automatically restart a stalled queue the second the phone regains internet
+window.addEventListener('online', () => { 
+    if (syncQueue.length > 0) processSyncQueue(); 
+});
+
 function updateSyncBadge() {
     const syncEl = document.getElementById('sync-status');
     if (!syncEl) return;
@@ -440,21 +445,26 @@ async function startDatabaseListeners() {
     }
 
     const custRef = db.ref('nwh/customers');
+    custRef.off(); // Prevent duplicate listeners on reconnect
     custRef.on('child_added', s => { cloudCustomers[s.key] = s.val(); scheduleRender(); });
     custRef.on('child_changed', s => { cloudCustomers[s.key] = s.val(); scheduleRender(); });
     custRef.on('child_removed', s => { delete cloudCustomers[s.key]; scheduleRender(); });
 
     const billsRef = db.ref('nwh/bills');
+    billsRef.off();
     billsRef.on('child_added', s => { allBillsMap.set(s.key, { key: s.key, ...s.val() }); scheduleRender(); });
     billsRef.on('child_changed', s => { allBillsMap.set(s.key, { key: s.key, ...s.val() }); scheduleRender(); });
     billsRef.on('child_removed', s => { allBillsMap.delete(s.key); scheduleRender(); });
 
     const pokasRef = db.ref('nwh/pokas');
+    pokasRef.off();
     pokasRef.on('child_added', s => { allPokasMap.set(s.key, { key: s.key, ...s.val() }); schedulePokaRender(); });
     pokasRef.on('child_changed', s => { allPokasMap.set(s.key, { key: s.key, ...s.val() }); schedulePokaRender(); });
     pokasRef.on('child_removed', s => { allPokasMap.delete(s.key); schedulePokaRender(); });
 
-    db.ref('nwh/inventory').on('value',s=>{
+    const invRef = db.ref('nwh/inventory');
+    invRef.off();
+    invRef.on('value',s=>{
       const val = s.val();
       if(Array.isArray(val)) inventoryList = val;
       else if(val && typeof val === 'object') inventoryList = Object.values(val);
@@ -633,41 +643,48 @@ function triggerCustomerAutoFill() {
     }
 }
 
-// FULLY REPLACED CONTACT PICKER FUNCTION
+// CRASH-PROOF & AUTO-SAVE CONTACT PICKER
 async function pickPhoneContact() {
     if ('contacts' in navigator && 'ContactsManager' in window) {
         try {
             const props = ['name', 'tel'];
             const contacts = await navigator.contacts.select(props, { multiple: false });
-            if (contacts.length > 0) {
+            
+            if (contacts && contacts.length > 0) {
                 const contact = contacts[0];
-                const cName = contact.name ? contact.name[0] : '';
-                const cPhone = contact.tel && contact.tel.length > 0 ? contact.tel[0].replace(/[^0-9+]/g, '') : '';
                 
+                // Safely extract name and phone, defaulting to empty string if missing
+                const cName = (contact.name && contact.name.length > 0) ? contact.name[0] : '';
+                const cPhone = (contact.tel && contact.tel.length > 0) ? contact.tel[0].replace(/[^0-9+]/g, '') : '';
+                
+                if (!cName && !cPhone) {
+                    alert("⚠️ Contact selected, but the OS returned no name or phone number.");
+                    return;
+                }
+
                 document.getElementById('customer-name').value = cName;
                 document.getElementById('customer-phone').value = cPhone;
                 triggerCustomerAutoFill();
                 
-                // Automatically save the imported contact to Firebase cloud
+                // Auto-save logic
                 if (cName) {
                     const safeName = cName.replace(/[.#$\[\]]/g, ' ').trim();
                     if(!cloudCustomers[safeName]) cloudCustomers[safeName] = { balance: "0", openingBalance: "0" };
-                    cloudCustomers[safeName].phone = cPhone;
+                    if(cPhone) cloudCustomers[safeName].phone = cPhone;
+                    
                     queueDatabaseWrite('nwh/customers/' + safeName, 'set', cloudCustomers[safeName]);
                     populateCustomerList();
                     
-                    // Briefly update the search bar to show success
                     const searchBox = document.getElementById('db-search');
                     if (searchBox) {
                         searchBox.placeholder = `✅ ${cName} saved to cloud!`;
                         setTimeout(() => searchBox.placeholder = "🔍 Search cloud database...", 3000);
                     }
                 }
-                
                 autoSaveState();
             }
         } catch (ex) {
-            // User cancelled the picker
+            alert("⚠️ Contact picker error: " + ex.message);
         }
     } else {
         alert("Contact Picker API is not supported on this device/browser.");
@@ -2023,7 +2040,13 @@ function captureElementToCanvas(targetElement, callback) {
 
     const options = { scale: safeScale, useCORS: true, allowTaint: true, backgroundColor: '#ffffff', logging: false, scrollY: -window.scrollY };
 
+    // Scroll Fix: Temporarily reset internal scroll of the preview modal so html2canvas doesn't clip
+    const parentScrollContainer = targetElement.closest('.modal-body') || document.body;
+    const originalScroll = parentScrollContainer.scrollTop;
+    parentScrollContainer.scrollTop = 0;
+
     html2canvas(renderHolder, options).then(function (canvas) {
+        parentScrollContainer.scrollTop = originalScroll; // Restore scroll after capture
         if (document.body.contains(renderHolder)) document.body.removeChild(renderHolder);
         callback(canvas);
     }).catch(function (error) {
@@ -2124,7 +2147,14 @@ function commitPendingBillToDatabase() {
         recalculateCustomerLedger(pendingBill.customer);
     } else {
         const realBillKey = generateOfflinePushKey('nwh/bills');
-        allBills.unshift({ key: realBillKey, ...pendingBill });
+        
+        // PUSH instead of UNSHIFT, then strictly sort to maintain chronological ledger math
+        allBills.push({ key: realBillKey, ...pendingBill });
+        allBills.sort((a, b) => {
+            const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
+            if (dateCmp !== 0) return dateCmp;
+            return (parseInt(a.invoiceNum, 10) || 0) - (parseInt(b.invoiceNum, 10) || 0);
+        });
 
         if (!cloudCustomers[pendingBill.customer]) cloudCustomers[pendingBill.customer] = { openingBalance: pendingBill.prevBalance || "0" };
         cloudCustomers[pendingBill.customer].phone = pendingBill.phone;
