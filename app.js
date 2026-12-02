@@ -653,15 +653,24 @@ async function pickPhoneContact() {
             if (contacts && contacts.length > 0) {
                 const contact = contacts[0];
                 
-                // Safely extract name and phone, defaulting to empty string if missing
                 const cName = (contact.name && contact.name.length > 0) ? contact.name[0] : '';
-                const cPhone = (contact.tel && contact.tel.length > 0) ? contact.tel[0].replace(/[^0-9+]/g, '') : '';
+                
+                // NEW: Loop through the tel array and grab the first valid string, ignoring the "(+ 5 more)" OS artifact
+                let cPhone = '';
+                if (contact.tel && contact.tel.length > 0) {
+                    for (let t of contact.tel) {
+                        if (typeof t === 'string' && t.trim() !== '') {
+                            cPhone = t.replace(/[^0-9+]/g, '');
+                            break;
+                        }
+                    }
+                }
                 
                 if (!cName && !cPhone) {
                     alert("⚠️ Contact selected, but the OS returned no name or phone number.");
                     return;
                 }
-
+                
                 document.getElementById('customer-name').value = cName;
                 document.getElementById('customer-phone').value = cPhone;
                 triggerCustomerAutoFill();
@@ -677,19 +686,20 @@ async function pickPhoneContact() {
                     
                     const searchBox = document.getElementById('db-search');
                     if (searchBox) {
-                        searchBox.placeholder = `✅ ${cName} saved to cloud!`;
+                        searchBox.placeholder = `✅ ${cName} saved!`;
                         setTimeout(() => searchBox.placeholder = "🔍 Search cloud database...", 3000);
                     }
                 }
                 autoSaveState();
             }
         } catch (ex) {
-            alert("⚠️ Contact picker error: " + ex.message);
+            // User cancelled or picker failed
         }
     } else {
         alert("Contact Picker API is not supported on this device/browser.");
     }
 }
+
 
 function saveCustomerOnly() {
     const name = document.getElementById('customer-name').value.trim();
