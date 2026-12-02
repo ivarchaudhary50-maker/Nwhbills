@@ -116,6 +116,11 @@ let _payKey = '', _payCust = '';
 
 let activeCatFilter = '';
 
+// Signature State
+let sigPadCanvas = null;
+let sigPadCtx = null;
+let isDrawing = false;
+
 function debounce(func, delay = 300) {
   let timeout;
   return function(...args) {
@@ -169,11 +174,21 @@ function checkAndRestoreAutoSave() {
                     addRow();
                 }
 
+                const notesContainer = document.getElementById('notes-container');
+                if(notesContainer) {
+                    notesContainer.innerHTML = '';
+                    if (draft.billNotes && draft.billNotes.length > 0) {
+                        draft.billNotes.forEach(n => addNoteRow(n.date, n.text));
+                    } else { addNoteRow(); }
+                }
+
                 const pokaContainer = document.getElementById('poka-groups-container');
                 if(pokaContainer) {
                     pokaContainer.innerHTML = '';
                     if (draft.pokaDetails && draft.pokaDetails.length > 0) {
                         draft.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || ''));
+                    } else {
+                        addPokaGroup();
                     }
                 }
                 
@@ -592,7 +607,7 @@ function openLedgerAdjustmentModal(custName) {
 }
 
 // ============================================================
-// CUSTOMER AUTO-FILL & CATALOG NORMALIZATION
+// CUSTOMER AUTO-FILL & SEARCH LOGIC
 // ============================================================
 function triggerCustomerAutoFill() {
     const nameEl = document.getElementById('customer-name');
@@ -618,6 +633,74 @@ function triggerCustomerAutoFill() {
     }
 }
 
+async function pickPhoneContact() {
+    if ('contacts' in navigator && 'ContactsManager' in window) {
+        try {
+            const props = ['name', 'tel'];
+            const contacts = await navigator.contacts.select(props, { multiple: false });
+            if (contacts.length > 0) {
+                const contact = contacts[0];
+                document.getElementById('customer-name').value = contact.name ? contact.name[0] : '';
+                let phone = contact.tel && contact.tel.length > 0 ? contact.tel[0] : '';
+                document.getElementById('customer-phone').value = phone.replace(/[^0-9+]/g, '');
+                triggerCustomerAutoFill();
+                autoSaveState();
+            }
+        } catch (ex) {
+            alert("Contact picker cancelled or failed.");
+        }
+    } else {
+        alert("Contact Picker API is not supported on this device/browser.");
+    }
+}
+
+function saveCustomerOnly() {
+    const name = document.getElementById('customer-name').value.trim();
+    if(!name) { alert("Enter a customer name first."); return; }
+    const safeName = name.replace(/[.#$\[\]]/g, ' ').trim();
+    const phone = document.getElementById('customer-phone').value.trim();
+    const address = document.getElementById('customer-address').value.trim();
+    
+    if(!cloudCustomers[safeName]) cloudCustomers[safeName] = { balance: "0", openingBalance: "0" };
+    cloudCustomers[safeName].phone = phone;
+    cloudCustomers[safeName].address = address;
+    
+    queueDatabaseWrite('nwh/customers/' + safeName, 'set', cloudCustomers[safeName]);
+    alert(`✅ Saved details for ${safeName}`);
+    populateCustomerList();
+}
+
+const debouncedSearchDB = debounce(() => {
+    const q = document.getElementById('db-search').value.toLowerCase().trim();
+    const res = document.getElementById('search-results');
+    if(!q) { res.style.display = 'none'; return; }
+    
+    let html = '';
+    // Search customers
+    Object.keys(cloudCustomers).forEach(c => {
+        if(c.toLowerCase().includes(q)) {
+            html += `<div class="sr-item" onclick="document.getElementById('customer-name').value='${escapeJsStr(c)}'; triggerCustomerAutoFill(); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';">👤 ${escapeHtmlAttr(c)}</div>`;
+        }
+    });
+    // Search Bills
+    allBills.forEach(b => {
+        if(b.invoiceNum.toString().includes(q) || b.customer.toLowerCase().includes(q)) {
+            html += `<div class="sr-item" onclick="loadBillForEdit('${b.key}'); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';">🧾 Invoice #${escapeHtmlAttr(b.invoiceNum)} - ${escapeHtmlAttr(b.customer)}</div>`;
+        }
+    });
+    
+    if(html) {
+        res.innerHTML = html;
+        res.style.display = 'block';
+    } else {
+        res.innerHTML = '<div style="padding:10px;text-align:center;color:var(--text3);font-size:0.8rem;">No results found</div>';
+        res.style.display = 'block';
+    }
+}, 300);
+
+// ============================================================
+// CATALOG NORMALIZATION & INVENTORY MANAGEMENT
+// ============================================================
 function normalizeCatalogItem(entry) {
     if (!entry) return null;
     if (typeof entry === 'string') return { name: entry.trim(), code: '', rate: '', category: '' };
@@ -639,6 +722,96 @@ function getNormalizedCatalog() {
         if (norm && norm.name) map.set(norm.name.toLowerCase(), norm);
     });
     return Array.from(map.values());
+}
+
+function renderInventory() {
+    let dl = document.getElementById('inventory-list');
+    if (!dl) {
+        dl = document.createElement('datalist');
+        dl.id = 'inventory-list';
+        document.body.appendChild(dl);
+    }
+    dl.innerHTML = '';
+    const catalog = getNormalizedCatalog();
+    catalog.forEach(it => {
+        const opt = document.createElement('option');
+        opt.value = it.name;
+        dl.appendChild(opt);
+    });
+}
+
+function renderInventoryCatalog() {
+    const container = document.getElementById('catalog-list-container');
+    if(!container) return;
+    const catalog = getNormalizedCatalog();
+    if (catalog.length === 0) {
+        container.innerHTML = `<div class="empty-state">No items in catalog</div>`;
+        return;
+    }
+    let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Rate</th><th>Action</th></tr></thead><tbody>`;
+    catalog.forEach((it, i) => {
+        html += `<tr>
+            <td><strong>${escapeHtmlAttr(it.name)}</strong>${it.category ? `<br><span style="font-size:10px;color:var(--text3)">${escapeHtmlAttr(it.category)}</span>` : ''}</td>
+            <td>${escapeHtmlAttr(it.code || '—')}</td>
+            <td>NRS ${escapeHtmlAttr(it.rate || '—')}</td>
+            <td><button class="btn btn-red btn-sm" onclick="deleteCatalogItem(${i})">🗑️</button></td>
+        </tr>`;
+    });
+    html += `</tbody></table>`;
+    container.innerHTML = html;
+}
+
+function addItemToCatalogFromUI() {
+    const name = document.getElementById('new-item-catalog-input').value.trim();
+    const code = document.getElementById('new-item-code-input').value.trim();
+    const rate = document.getElementById('new-item-rate-input').value.trim();
+    const cat = document.getElementById('new-item-cat-input').value.trim();
+
+    if(!name) { alert("Garment description is required"); return; }
+    
+    const newItem = { name, code, rate, category: cat };
+    inventoryList.push(newItem);
+    
+    queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
+    
+    document.getElementById('new-item-catalog-input').value = '';
+    document.getElementById('new-item-code-input').value = '';
+    document.getElementById('new-item-rate-input').value = '';
+    document.getElementById('new-item-cat-input').value = '';
+    
+    alert("✅ Added to catalog");
+}
+
+function deleteCatalogItem(index) {
+    if(confirm("Delete this item from catalog?")) {
+        inventoryList.splice(index, 1);
+        queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
+    }
+}
+
+function filterInventoryList() {
+    const q = document.getElementById('inventory-search').value.toLowerCase();
+    const rows = document.querySelectorAll('#catalog-list-container tbody tr');
+    rows.forEach(r => {
+        r.style.display = r.innerText.toLowerCase().includes(q) ? '' : 'none';
+    });
+}
+
+function saveNewItems(items) {
+    let changed = false;
+    const catalog = getNormalizedCatalog();
+    const catalogNames = catalog.map(c => c.name.toLowerCase());
+    
+    items.forEach(it => {
+        if (it.desc && !catalogNames.includes(it.desc.toLowerCase())) {
+            inventoryList.push({ name: it.desc, code: it.code || '', rate: it.rate || '', category: '' });
+            catalogNames.push(it.desc.toLowerCase());
+            changed = true;
+        }
+    });
+    if (changed) {
+        queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
+    }
 }
 
 // ============================================================
@@ -1373,6 +1546,26 @@ function syncPokasToInvoice() {
 // ============================================================
 // INVOICE CORE
 // ============================================================
+function checkAndAutoFillRate(inputElement) {
+    const row = inputElement.closest('tr');
+    if(!row) return;
+    const desc = inputElement.value.trim().toLowerCase();
+    const catalog = getNormalizedCatalog();
+    const matched = catalog.find(c => c.name.toLowerCase() === desc);
+    
+    if (matched) {
+        const rateInp = row.querySelector('.rate');
+        const codeInp = row.querySelector('.item-code');
+        if(matched.rate && !rateInp.value) rateInp.value = matched.rate;
+        if(matched.code && !codeInp.value) codeInp.value = matched.code;
+        calc();
+    }
+}
+
+function manualRateOverride(inputElement) {
+    calc();
+}
+
 function addRow(desc='',qty='',rate='',code=''){
   const tbody = document.getElementById('invoice-items'); if(!tbody) return;
   const tr = document.createElement('tr');
@@ -1384,6 +1577,20 @@ function addRow(desc='',qty='',rate='',code=''){
     <td class="no-print"><button class="del-row" onclick="this.closest('tr').remove();calc();throttledAutoSave();">✕</button></td>`;
   tbody.appendChild(tr);
   if(qty || rate) calc();
+}
+
+function addNoteRow(date = '', text = '') {
+    const c = document.getElementById('notes-container');
+    if(!c) return;
+    const row = document.createElement('div');
+    row.className = 'note-row';
+    row.style = 'display:flex; gap:8px; margin-bottom:8px; align-items:center;';
+    row.innerHTML = `
+        <input type="text" class="inp note-date" placeholder="Date/Ref" style="flex:1" value="${escapeHtmlAttr(date)}" oninput="throttledAutoSave()">
+        <input type="text" class="inp note-text" placeholder="Note description..." style="flex:3" value="${escapeHtmlAttr(text)}" oninput="throttledAutoSave()">
+        <button class="del-row" onclick="this.closest('.note-row').remove(); throttledAutoSave();" style="padding: 6px 12px; background: #fee2e2; color: #991b1b; border-radius:8px; border:none; cursor:pointer;">✕</button>
+    `;
+    c.appendChild(row);
 }
 
 function calc(){
@@ -1435,6 +1642,60 @@ function resetFormInputsSilently() {
   editBillKey = null; editInvoiceNum = null; editOriginalCustomer = null; pendingBill = null;
   document.getElementById('tab-invoice').innerHTML = `🧾 <span class="L" data-k="New Invoice">New Invoice</span>`;
   document.getElementById('invoice-number').innerText = cloudNextInvoice;
+}
+
+// ============================================================
+// SIGNATURE PAD LOGIC
+// ============================================================
+function clearSignature() {
+    const img = document.getElementById('bill-sig-img');
+    if (img) {
+        img.src = EMPTY_IMG;
+        img.style.display = 'none';
+    }
+}
+
+function openSignaturePad() {
+    document.getElementById('sig-pad-modal').classList.add('open');
+    setTimeout(initSignaturePad, 100);
+}
+
+function initSignaturePad() {
+    sigPadCanvas = document.getElementById('large-sig-canvas');
+    if(!sigPadCanvas) return;
+    
+    sigPadCanvas.width = sigPadCanvas.offsetWidth;
+    sigPadCanvas.height = sigPadCanvas.offsetHeight;
+    sigPadCtx = sigPadCanvas.getContext('2d');
+    sigPadCtx.lineWidth = 3;
+    sigPadCtx.lineCap = 'round';
+    sigPadCtx.strokeStyle = '#0f172a';
+
+    sigPadCanvas.onmousedown = (e) => { isDrawing = true; sigPadCtx.beginPath(); sigPadCtx.moveTo(e.offsetX, e.offsetY); };
+    sigPadCanvas.onmousemove = (e) => { if(isDrawing) { sigPadCtx.lineTo(e.offsetX, e.offsetY); sigPadCtx.stroke(); } };
+    sigPadCanvas.onmouseup = () => isDrawing = false;
+    sigPadCanvas.onmouseout = () => isDrawing = false;
+
+    sigPadCanvas.ontouchstart = (e) => { e.preventDefault(); isDrawing = true; const rect = sigPadCanvas.getBoundingClientRect(); sigPadCtx.beginPath(); sigPadCtx.moveTo(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top); };
+    sigPadCanvas.ontouchmove = (e) => { e.preventDefault(); if(isDrawing) { const rect = sigPadCanvas.getBoundingClientRect(); sigPadCtx.lineTo(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top); sigPadCtx.stroke(); } };
+    sigPadCanvas.ontouchend = () => isDrawing = false;
+}
+
+function clearLargeSignature() {
+    if(sigPadCtx && sigPadCanvas) {
+        sigPadCtx.clearRect(0,0, sigPadCanvas.width, sigPadCanvas.height);
+    }
+}
+
+function saveLargeSignature() {
+    if(!sigPadCanvas) return;
+    const dataUrl = sigPadCanvas.toDataURL('image/png');
+    const img = document.getElementById('bill-sig-img');
+    if (img) {
+        img.src = dataUrl;
+        img.style.display = 'block';
+    }
+    closeModal('sig-pad-modal');
 }
 
 // ============================================================
@@ -1802,6 +2063,27 @@ function downloadElementAsPDF(targetElement, filename, callback) {
     });
 }
 
+// Packing Slip Export Handlers
+function downloadSlipOnly() {
+    const targetElement = document.getElementById('actual-slip-to-render');
+    const safeCust = document.getElementById('slip-customer').value.trim().replace(/[^a-zA-Z0-9]/g, '_') || 'Slip';
+    downloadElementAsImage(targetElement, `PackingSlip-${safeCust}.png`, () => {
+        closeModal('slip-modal');
+    });
+}
+function downloadSlipOnlyPDF() {
+    const targetElement = document.getElementById('actual-slip-to-render');
+    const safeCust = document.getElementById('slip-customer').value.trim().replace(/[^a-zA-Z0-9]/g, '_') || 'Slip';
+    downloadElementAsPDF(targetElement, `PackingSlip-${safeCust}.pdf`, () => {
+        closeModal('slip-modal');
+    });
+}
+function shareSlipOnlyNative() {
+    const targetElement = document.getElementById('actual-slip-to-render');
+    const safeCust = document.getElementById('slip-customer').value.trim().replace(/[^a-zA-Z0-9]/g, '_') || 'Slip';
+    shareElementAsImageNative(targetElement, `PackingSlip-${safeCust}.png`, `📦 Packing Slip for ${safeCust}`);
+}
+
 // ============================================================
 // COMMIT BILL TO DATABASE & BRUTAL DOM RESET ON CLOSE
 // ============================================================
@@ -1883,6 +2165,28 @@ function confirmAndShareNative() {
         closeModal('preview-modal');
         brutalResetAfterDownload();
     });
+}
+
+function shareWA() {
+    const bill = extractPendingBillData();
+    if(!bill || !bill.customer) { alert("Enter customer details first."); return; }
+    let msg = `🏪 *Rabi Kapada Pasal*\n\n📄 *Invoice Draft / Details*\n👤 Customer: ${bill.customer}\n`;
+    if(bill.items && bill.items.length > 0) {
+        msg += `\n📦 *Items:*\n`;
+        bill.items.forEach(it => {
+            msg += `- ${it.desc} (${it.qty} pcs)\n`;
+        });
+    }
+    msg += `\n💵 *Total Bill:* NRS ${parseInt(bill.billAmount||0).toLocaleString('en-IN')}`;
+    if(bill.remaining > 0) msg += `\n🔴 *Baki (Remaining):* NRS ${parseInt(bill.remaining||0).toLocaleString('en-IN')}`;
+    
+    const cu = cloudCustomers[bill.customer];
+    let phone = (cu && cu.phone) ? cu.phone.replace(/\D/g,'') : '';
+    if(phone) {
+        window.open('https://wa.me/'+phone+'?text='+encodeURIComponent(msg),'_blank');
+    } else {
+        window.open('https://api.whatsapp.com/send?text='+encodeURIComponent(msg),'_blank');
+    }
 }
 
 function confirmAndDownloadPDF() {
