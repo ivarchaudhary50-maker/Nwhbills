@@ -694,7 +694,6 @@ function initSuggestionBar() {
         if (isSuggestInput(e.target)) updateSuggestions(e.target);
     });
     
-    // Increased timeout slightly just in case, though the ontouchstart prevents the race entirely
     document.addEventListener('focusout', () => {
         setTimeout(() => {
             if (!document.activeElement || !isSuggestInput(document.activeElement)) bar.style.display = 'none';
@@ -721,7 +720,7 @@ function updateSuggestions(target) {
             const baki = getCustomerTrueBalance(name);
             btn.innerHTML = `<span>${escapeHtmlAttr(name)}</span>${baki > 0 ? `<small>Due: ${baki}</small>` : ''}`;
             
-            // SECURITY: Prevent the onblur timeout race condition on mobile Safari/Chrome
+            // SECURITY: Prevent Android touch-blur race condition from hiding dropdown before click
             btn.onmousedown = (e) => e.preventDefault();
             btn.ontouchstart = (e) => e.preventDefault();
             
@@ -756,7 +755,7 @@ function updateSuggestions(target) {
             if (it.rate) meta.push(`Rs.${it.rate}`);
             btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${meta.length ? `<small>${escapeHtmlAttr(meta.join(' • '))}</small>` : ''}`;
             
-            // SECURITY: Prevent the onblur timeout race condition on mobile Safari/Chrome
+            // SECURITY: Prevent Android touch-blur race condition from hiding dropdown before click
             btn.onmousedown = (e) => e.preventDefault();
             btn.ontouchstart = (e) => e.preventDefault();
             
@@ -2474,38 +2473,6 @@ function downloadReceiptImage() {
 }
 
 function closeModal(id){document.getElementById(id).classList.remove('open');}
-
-function searchDB(){
-  const q=document.getElementById('db-search').value.toLowerCase(),box=document.getElementById('search-results');
-  box.innerHTML='';
-  if(q.length<1){box.style.display='none';return;}
-  let n=0;
-  for(let name in cloudCustomers){
-    const cu = cloudCustomers[name];
-    if (!cu) continue; // SECURITY GUARD: Prevent crash on phantom null nodes
-    const ph=(cu.phone||'').toLowerCase();
-    if(name.toLowerCase().includes(q)||ph.includes(q)){
-      const d=document.createElement('div');
-      d.className='sr-item';
-      const baki = getCustomerTrueBalance(name);
-      d.innerHTML=`<span><strong>${escapeHtmlAttr(name)}</strong> &nbsp;${escapeHtmlAttr(cu.phone||'')}</span><span class="badge ${baki>0?'b-red':'b-green'}">NRS ${baki.toLocaleString('en-IN')}</span>`;
-      
-      // SECURITY: Prevent Android touch-blur race condition from hiding dropdown before click
-      d.onmousedown = (e) => e.preventDefault();
-      d.ontouchstart = (e) => e.preventDefault();
-      
-      d.onclick=()=>{
-          document.getElementById('customer-name').value=name;
-          triggerCustomerAutoFill();
-          document.getElementById('db-search').value='';box.style.display='none';
-          document.querySelectorAll('.item-desc').forEach(el => checkAndAutoFillRate(el));
-      };
-      box.appendChild(d);n++;
-    }
-  }
-  box.style.display=n?'block':'none';
-}
-const debouncedSearchDB = debounce(searchDB);
 
 // ============================================================
 // DOM VIRTUALIZATION FOR HISTORY & LEDGER
