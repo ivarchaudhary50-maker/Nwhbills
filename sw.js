@@ -1,40 +1,44 @@
-const CACHE_NAME = 'rabi-kapada-v2'; // Updated to v2 to bust the old cache
+const CACHE_NAME = 'rkp-billing-cache-v1'; // Name doesn't matter anymore, it self-cleans
 const urlsToCache = [
-  './',
-  './index.html',
-  './manifest.json',
-  './icon.png'
+  '/',
+  '/index.html',
+  '/app.js',
+  '/manifest.json'
 ];
 
-// Install and cache
 self.addEventListener('install', event => {
-  self.skipWaiting(); // Force the new version to take over immediately
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(urlsToCache))
-  );
+    // Instantly force the new service worker to take over, bypassing the wait state
+    self.skipWaiting();
+    event.waitUntil(
+        caches.open(CACHE_NAME).then(cache => cache.addAll(urlsToCache))
+    );
 });
 
-// Clean up old caches (deletes v1)
 self.addEventListener('activate', event => {
-  event.waitUntil(
-    caches.keys().then(cacheNames => {
-      return Promise.all(
-        cacheNames.map(cacheName => {
-          if (cacheName !== CACHE_NAME) {
-            return caches.delete(cacheName);
-          }
-        })
-      );
-    })
-  );
-  self.clients.claim();
+    // Claim all open tabs immediately and wipe out ANY old caches instantly
+    event.waitUntil(
+        caches.keys().then(cacheNames => {
+            return Promise.all(
+                cacheNames.map(cacheName => {
+                    if (cacheName !== CACHE_NAME) return caches.delete(cacheName);
+                })
+            );
+        }).then(() => self.clients.claim())
+    );
 });
 
-// NETWORK FIRST STRATEGY: Always get the newest code if online, fallback to offline cache
 self.addEventListener('fetch', event => {
-  event.respondWith(
-    fetch(event.request).catch(() => {
-      return caches.match(event.request);
-    })
-  );
+    // NETWORK-FIRST STRATEGY: Always try to get the newest code from Vercel first.
+    // If offline, fallback to the cache. This permanently stops the ?v= loop.
+    if (event.request.method !== 'GET') return;
+    
+    event.respondWith(
+        fetch(event.request).then(response => {
+            const clone = response.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(event.request, clone));
+            return response;
+        }).catch(() => {
+            return caches.match(event.request);
+        })
+    );
 });
