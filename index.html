@@ -6,7 +6,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Rabi Kapada Pasal - Cloud Billing v45.3</title>
+<title>Rabi Kapada Pasal - Cloud Billing v46.0</title>
 
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon.png">
@@ -263,7 +263,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
     <div class="nav-logo">🏪</div>
     <div>
       <div class="nav-title">Rabi Kapada Pasal</div>
-      <div class="nav-sub" id="nav-sub">Cloud Billing System v45.3</div>
+      <div class="nav-sub" id="nav-sub">Cloud Billing System v46.0</div>
     </div>
   </div>
   <div class="nav-actions">
@@ -363,7 +363,7 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
       <div class="t-row"><label><span class="L" data-k="Transport (+)">Transport (+)</span></label><input type="number" class="t-inp" id="transport-expense" placeholder="0" min="0" oninput="calc(); autoSaveState();"></div>
       <div class="t-row"><label><span class="L" data-k="Discount (-)">Discount (-)</span></label><input type="number" class="t-inp" id="discount-amount" placeholder="0" min="0" oninput="calc(); autoSaveState();" style="color:var(--red);"></div>
       <div class="t-row" style="font-weight:600;"><label><span class="L" data-k="Today's Bill NRS">Today's Bill NRS</span></label><span class="t-val" id="current-bill">0</span></div>
-      <div class="t-row r-row"><label><span class="L" data-k="Purano Baki (+)">Purano Baki (+</span></label><input type="number" class="t-inp" id="prev-balance" placeholder="0" min="0" oninput="calc(); autoSaveState();" style="color:#9a3412;"></div>
+      <div class="t-row r-row"><label><span class="L" data-k="Purano Baki (+)">Purano Baki (+)</span></label><input type="number" class="t-inp" id="prev-balance" placeholder="0" min="0" oninput="calc(); autoSaveState();" style="color:#9a3412;"></div>
       <div class="t-row grand"><label><span class="L" data-k="Jamma Total">Jamma Total</span></label><span class="t-val" id="grand-total">0</span></div>
       <div class="t-row g-row" style="align-items: flex-start;">
         <div style="display:flex; flex-direction:column; gap:3px;">
@@ -689,7 +689,10 @@ details.poka-card-wrapper[open] summary:after { content: "▲"; }
   </div>
 </div>
 
-<script src="app.js?v=46"></script>
+<datalist id="customer-list"></datalist>
+<datalist id="transport-list"></datalist>
+
+<script src="app.js"></script>
 
 </body>
 </html>
