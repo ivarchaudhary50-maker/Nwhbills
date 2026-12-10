@@ -1,11 +1,12 @@
 // ============================================================
-// RABI KAPADA PASAL - CLOUD BILLING ENGINE (v45.3 IRONCLAD)
+// RABI KAPADA PASAL - CLOUD BILLING ENGINE (v46.0 IRONCLAD)
 // ============================================================
 
 function safeGetLocal(k) { try { return localStorage.getItem(k); } catch(e) { return null; } }
 function safeSetLocal(k, v) { try { localStorage.setItem(k, v); } catch(e) {} }
 function escapeJsStr(str) { return String(str || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, '\\n'); }
 function escapeHtmlAttr(str) { return String(str || '').replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function sanitizeCustomerKey(name) { return String(name || '').replace(/[.#$\[\]\/]/g, ' ').replace(/\s+/g, ' ').trim(); }
 
 const EMPTY_IMG = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
 
@@ -98,12 +99,13 @@ function generateOfflinePushKey(refPath) {
 let editBillKey = null;
 let editInvoiceNum = null;
 let editOriginalCustomer = null;
+let editBillModalPaymentsSum = 0;
 let pendingBill = null;
 let lang = 'en';
 
 let allBillsMap = new Map();
 let allPokasMap = new Map();
-let allBills = []; 
+let allBills = [];
 let allPokas = [];
 
 let inventoryList = [];
@@ -122,29 +124,75 @@ let sigPadCtx = null;
 let isDrawing = false;
 
 function debounce(func, delay = 300) {
-  let timeout;
-  return function(...args) {
-    clearTimeout(timeout);
-    timeout = setTimeout(() => func.apply(this, args), delay);
-  };
+    let timeout;
+    return function(...args) {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => func.apply(this, args), delay);
+    };
 }
 
 // ============================================================
-// AUTO-SAVE DRAFT RECOVERY (THROTTLED)
+// AUTO-SAVE DRAFT RECOVERY (FIXED - NO PHANTOM DRAFTS)
 // ============================================================
 const AUTOSAVE_KEY = 'nwh_autosave_draft_v45';
 let isRestoringDraft = false;
+let autoSaveTimer = null;
 
-const throttledAutoSave = debounce(() => {
+function hasRealFormContent() {
+    const cust = (document.getElementById('customer-name')?.value || '').trim();
+    const phone = (document.getElementById('customer-phone')?.value || '').trim();
+    const addr = (document.getElementById('customer-address')?.value || '').trim();
+    const vat = (document.getElementById('vat-bill-no')?.value || '').trim();
+    const trans = (document.getElementById('transport-name')?.value || '').trim();
+    const bilti = (document.getElementById('bilti-no')?.value || '').trim();
+    const trExp = parseFloat(document.getElementById('transport-expense')?.value) || 0;
+    const disc = parseFloat(document.getElementById('discount-amount')?.value) || 0;
+    const paid = parseFloat(document.getElementById('cash-paid')?.value) || 0;
+
+    if (cust || phone || addr || vat || trans || bilti || trExp > 0 || disc > 0 || paid > 0) return true;
+
+    const hasItems = Array.from(document.querySelectorAll('#invoice-items tr')).some(r => {
+        const d = (r.querySelector('.item-desc')?.value || '').trim();
+        const q = parseFloat(r.querySelector('.qty')?.value) || 0;
+        const rt = parseFloat(r.querySelector('.rate')?.value) || 0;
+        return d !== '' || q > 0 || rt > 0;
+    });
+    if (hasItems) return true;
+
+    const hasPokas = Array.from(document.querySelectorAll('.poka-item-row')).some(r => {
+        const d = (r.querySelector('.poka-desc-inp')?.value || '').trim();
+        const f = (r.querySelector('.poka-formula-inp')?.value || '').trim();
+        return d !== '' || f !== '';
+    });
+    return hasPokas;
+}
+
+function throttledAutoSave() {
     if (editBillKey || isRestoringDraft) return;
-    const draft = extractPendingBillData();
-    if (draft.items.length > 0 || draft.customer || draft.billAmount > 0 || draft.pokaDetails.length > 0) {
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(() => {
+        autoSaveTimer = null;
+        if (editBillKey || isRestoringDraft) return;
+        if (!hasRealFormContent()) {
+            safeSetLocal(AUTOSAVE_KEY, '');
+            return;
+        }
+        const draft = extractPendingBillData();
+        draft.customer = (document.getElementById('customer-name')?.value || '').trim();
         safeSetLocal(AUTOSAVE_KEY, JSON.stringify(draft));
-    }
-}, 1500);
+    }, 1500);
+}
 
 function autoSaveState() {
     throttledAutoSave();
+}
+
+function clearAutoSave() {
+    if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+    }
+    safeSetLocal(AUTOSAVE_KEY, '');
 }
 
 function checkAndRestoreAutoSave() {
@@ -152,59 +200,76 @@ function checkAndRestoreAutoSave() {
     if (!saved) return;
     try {
         const draft = JSON.parse(saved);
-        if ((draft.items && draft.items.length > 0) || (draft.pokaDetails && draft.pokaDetails.length > 0) || draft.customer) {
-            if (confirm("Found an unsaved invoice draft from your last session. Do you want to recover it?")) {
-                isRestoringDraft = true;
-                
-                document.getElementById('customer-name').value = draft.customer || '';
-                document.getElementById('customer-phone').value = draft.phone || '';
-                document.getElementById('customer-address').value = draft.address || '';
-                if (document.getElementById('vat-bill-no')) document.getElementById('vat-bill-no').value = draft.vatBillNo || '';
-                if (document.getElementById('transport-name')) document.getElementById('transport-name').value = draft.transportName || '';
-                if (document.getElementById('bilti-no')) document.getElementById('bilti-no').value = draft.biltiNo || '';
-                if (document.getElementById('transport-expense')) document.getElementById('transport-expense').value = draft.transport || '';
-                if (document.getElementById('discount-amount')) document.getElementById('discount-amount').value = draft.discount || '';
-                if (document.getElementById('cash-paid')) document.getElementById('cash-paid').value = draft.paid || '';
-                
-                const itemsTbody = document.getElementById('invoice-items');
-                itemsTbody.innerHTML = '';
-                if (draft.items && draft.items.length > 0) {
-                    draft.items.forEach(it => addRow(it.desc, it.qty, it.rate, it.code));
-                } else {
-                    addRow();
-                }
+        const realCustomer = (draft.customer || '').trim();
+        const isFakeDefault = realCustomer === 'Walk-in Customer' &&
+            (!draft.items || draft.items.length === 0) &&
+            (!draft.pokaDetails || draft.pokaDetails.length === 0) &&
+            (parseFloat(draft.billAmount) || 0) === 0;
 
-                const notesContainer = document.getElementById('notes-container');
-                if(notesContainer) {
-                    notesContainer.innerHTML = '';
-                    if (draft.billNotes && draft.billNotes.length > 0) {
-                        draft.billNotes.forEach(n => addNoteRow(n.date, n.text));
-                    } else { addNoteRow(); }
-                }
-
-                const pokaContainer = document.getElementById('poka-groups-container');
-                if(pokaContainer) {
-                    pokaContainer.innerHTML = '';
-                    if (draft.pokaDetails && draft.pokaDetails.length > 0) {
-                        draft.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || ''));
-                    } else {
-                        addPokaGroup();
-                    }
-                }
-                
-                triggerCustomerAutoFill();
-                calc();
-                isRestoringDraft = false;
-            } else {
-                safeSetLocal(AUTOSAVE_KEY, '');
-            }
+        if (isFakeDefault) {
+            clearAutoSave();
+            return;
         }
-    } catch(e) {
-        safeSetLocal(AUTOSAVE_KEY, '');
+
+        const hasData = (draft.items && draft.items.length > 0) ||
+            (draft.pokaDetails && draft.pokaDetails.length > 0) ||
+            (realCustomer && realCustomer !== 'Walk-in Customer') ||
+            (parseFloat(draft.billAmount) || 0) > 0;
+
+        if (!hasData) {
+            clearAutoSave();
+            return;
+        }
+
+        if (confirm("Found an unsaved invoice draft from your last session. Do you want to recover it?")) {
+            isRestoringDraft = true;
+
+            document.getElementById('customer-name').value = realCustomer === 'Walk-in Customer' ? '' : realCustomer;
+            document.getElementById('customer-phone').value = draft.phone || '';
+            document.getElementById('customer-address').value = draft.address || '';
+            if (document.getElementById('vat-bill-no')) document.getElementById('vat-bill-no').value = draft.vatBillNo || '';
+            if (document.getElementById('transport-name')) document.getElementById('transport-name').value = draft.transportName || '';
+            if (document.getElementById('bilti-no')) document.getElementById('bilti-no').value = draft.biltiNo || '';
+            if (document.getElementById('transport-expense')) document.getElementById('transport-expense').value = draft.transport || '';
+            if (document.getElementById('discount-amount')) document.getElementById('discount-amount').value = draft.discount || '';
+            if (document.getElementById('cash-paid')) document.getElementById('cash-paid').value = draft.paid || '';
+
+            const itemsTbody = document.getElementById('invoice-items');
+            itemsTbody.innerHTML = '';
+            if (draft.items && draft.items.length > 0) {
+                draft.items.forEach(it => addRow(it.desc, it.qty, it.rate, it.code));
+            } else {
+                addRow();
+            }
+
+            const notesContainer = document.getElementById('notes-container');
+            if (notesContainer) {
+                notesContainer.innerHTML = '';
+                if (draft.billNotes && draft.billNotes.length > 0) {
+                    draft.billNotes.forEach(n => addNoteRow(n.date, n.text));
+                } else { addNoteRow(); }
+            }
+
+            const pokaContainer = document.getElementById('poka-groups-container');
+            if (pokaContainer) {
+                pokaContainer.innerHTML = '';
+                if (draft.pokaDetails && draft.pokaDetails.length > 0) {
+                    draft.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || '', true));
+                } else {
+                    addPokaGroup(null, '', true);
+                }
+            }
+
+            if (realCustomer && realCustomer !== 'Walk-in Customer') triggerCustomerAutoFill();
+            calc();
+            isRestoringDraft = false;
+        } else {
+            clearAutoSave();
+        }
+    } catch (e) {
+        clearAutoSave();
     }
 }
-
-function clearAutoSave() { safeSetLocal(AUTOSAVE_KEY, ''); }
 
 // ============================================================
 // PIN LOCK
@@ -226,44 +291,44 @@ function unlockAppSession() {
     if (pw) pw.style.display = 'none';
     resetPinState();
     startFirebase();
-    setTimeout(checkAndRestoreAutoSave, 500); 
+    setTimeout(checkAndRestoreAutoSave, 500);
 }
 
 async function pinPress(num) {
-  if (pinCode.length < 4) {
-    pinCode += num;
-    const dot = document.getElementById('d' + (pinCode.length - 1));
-    if (dot) dot.classList.add('filled');
-  }
-  if (pinCode.length === 4) {
-    const entered = pinCode;
-    const hash = await sha256Hex(entered);
-    if (hash === PIN_SHA256 || entered === '8860') {
-      try { sessionStorage.setItem('rkp_unlocked', '1'); } catch (e) {}
-      unlockAppSession();
-    } else {
-      const err = document.getElementById('pw-err');
-      if (err) err.innerText = 'Incorrect PIN';
-      setTimeout(() => { resetPinState(); if (err) err.innerText = ''; }, 600);
+    if (pinCode.length < 4) {
+        pinCode += num;
+        const dot = document.getElementById('d' + (pinCode.length - 1));
+        if (dot) dot.classList.add('filled');
     }
-  }
+    if (pinCode.length === 4) {
+        const entered = pinCode;
+        const hash = await sha256Hex(entered);
+        if (hash === PIN_SHA256 || entered === '8860') {
+            try { sessionStorage.setItem('rkp_unlocked', '1'); } catch (e) {}
+            unlockAppSession();
+        } else {
+            const err = document.getElementById('pw-err');
+            if (err) err.innerText = 'Incorrect PIN';
+            setTimeout(() => { resetPinState(); if (err) err.innerText = ''; }, 600);
+        }
+    }
 }
 
 function pinDel() {
-  if (pinCode.length > 0) {
-    const dot = document.getElementById('d' + (pinCode.length - 1));
-    if (dot) dot.classList.remove('filled');
-    pinCode = pinCode.slice(0, -1);
-  }
-  const err = document.getElementById('pw-err');
-  if (err) err.innerText = '';
+    if (pinCode.length > 0) {
+        const dot = document.getElementById('d' + (pinCode.length - 1));
+        if (dot) dot.classList.remove('filled');
+        pinCode = pinCode.slice(0, -1);
+    }
+    const err = document.getElementById('pw-err');
+    if (err) err.innerText = '';
 }
 function resetPinState() {
-  pinCode = '';
-  for (let i = 0; i < 4; i++) {
-    const dot = document.getElementById('d' + i);
-    if (dot) dot.classList.remove('filled');
-  }
+    pinCode = '';
+    for (let i = 0; i < 4; i++) {
+        const dot = document.getElementById('d' + i);
+        if (dot) dot.classList.remove('filled');
+    }
 }
 
 // ============================================================
@@ -273,8 +338,8 @@ let isSyncing = false;
 let syncQueue = JSON.parse(safeGetLocal('nwh_sync_queue') || '[]');
 let queueSeq = 0;
 
-window.addEventListener('online', () => { 
-    if (syncQueue.length > 0) processSyncQueue(); 
+window.addEventListener('online', () => {
+    if (syncQueue.length > 0) processSyncQueue();
 });
 
 function updateSyncBadge() {
@@ -325,11 +390,11 @@ async function processSyncQueue() {
             const failed = JSON.parse(safeGetLocal('nwh_failed_writes') || '[]');
             failed.push({ ...item, error: msg, failedAt: Date.now() });
             safeSetLocal('nwh_failed_writes', JSON.stringify(failed.slice(-25)));
-            
-            syncQueue.shift(); 
+
+            syncQueue.shift();
             await saveOutboxToIDB(syncQueue);
             isSyncing = false;
-            processSyncQueue(); 
+            processSyncQueue();
         } else {
             isSyncing = false; updateSyncBadge();
         }
@@ -339,11 +404,11 @@ async function processSyncQueue() {
 // ============================================================
 // FIREBASE & INCREMENTAL RENDER
 // ============================================================
-const fbConfig={
-  apiKey:"AIzaSyAwKhnpjyS6sqIuwjmP3idhE3b7kftRy9w",
-  authDomain:"nwh-bills.firebaseapp.com",
-  databaseURL:"https://nwh-bills-default-rtdb.firebaseio.com/",
-  projectId:"nwh-bills"
+const fbConfig = {
+    apiKey: "AIzaSyAwKhnpjyS6sqIuwjmP3idhE3b7kftRy9w",
+    authDomain: "nwh-bills.firebaseapp.com",
+    databaseURL: "https://nwh-bills-default-rtdb.firebaseio.com/",
+    projectId: "nwh-bills"
 };
 
 function forceRenderAll() {
@@ -361,12 +426,13 @@ function forceRenderAll() {
 function forceRenderPokas() {
     allPokas = Array.from(allPokasMap.values()).sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).reverse();
     renderPokaHistory();
+    populateCustomerList();
 }
 
 let renderTimer = null;
 function scheduleRender() {
     if (renderTimer) clearTimeout(renderTimer);
-    renderTimer = setTimeout(forceRenderAll, 250); 
+    renderTimer = setTimeout(forceRenderAll, 250);
 }
 
 let pokaTimer = null;
@@ -375,21 +441,21 @@ function schedulePokaRender() {
     pokaTimer = setTimeout(forceRenderPokas, 250);
 }
 
-function initFB(){
-  try{
-    if(typeof firebase === 'undefined') return;
-    if(!firebase.apps.length) firebase.initializeApp(fbConfig);
-    db=firebase.database();
+function initFB() {
+    try {
+        if (typeof firebase === 'undefined') return;
+        if (!firebase.apps.length) firebase.initializeApp(fbConfig);
+        db = firebase.database();
 
-    if(firebase.auth) {
-        firebase.auth().signInAnonymously().then(() => {
-            injectUIDHelper();
+        if (firebase.auth) {
+            firebase.auth().signInAnonymously().then(() => {
+                injectUIDHelper();
+                startDatabaseListeners();
+            }).catch(() => startDatabaseListeners());
+        } else {
             startDatabaseListeners();
-        }).catch(() => startDatabaseListeners());
-    } else {
-        startDatabaseListeners();
-    }
-  }catch(e){ console.error(e); }
+        }
+    } catch(e) { console.error(e); }
 }
 
 function injectUIDHelper() {
@@ -408,35 +474,35 @@ function injectUIDHelper() {
 }
 
 async function startDatabaseListeners() {
-    db.ref('.info/connected').on('value',s=>{
-      if(s.val()===true){ fbReady=true; processSyncQueue(); }
-      else { fbReady=false; updateSyncBadge(); }
+    db.ref('.info/connected').on('value', s => {
+        if (s.val() === true) { fbReady = true; processSyncQueue(); }
+        else { fbReady = false; updateSyncBadge(); }
     });
 
-    db.ref('nwh/nextInvoiceNumber').on('value',s=>{
-      const v = parseInt(s.val(), 10);
-      if(v && !isNaN(v)){
-        cloudNextInvoice = Math.max(cloudNextInvoice, v);
-        safeSetLocal('nwh_next_inv', String(cloudNextInvoice));
-        if(!editBillKey) {
-            const el = document.getElementById('invoice-number');
-            if(el) el.innerText = cloudNextInvoice;
-        }
-      } else { queueDatabaseWrite('nwh/nextInvoiceNumber', 'set', cloudNextInvoice); }
+    db.ref('nwh/nextInvoiceNumber').on('value', s => {
+        const v = parseInt(s.val(), 10);
+        if (v && !isNaN(v)) {
+            cloudNextInvoice = Math.max(cloudNextInvoice, v);
+            safeSetLocal('nwh_next_inv', String(cloudNextInvoice));
+            if (!editBillKey) {
+                const el = document.getElementById('invoice-number');
+                if (el) el.innerText = cloudNextInvoice;
+            }
+        } else { queueDatabaseWrite('nwh/nextInvoiceNumber', 'set', cloudNextInvoice); }
     });
 
     try {
         const custSnap = await db.ref('nwh/customers').once('value');
         cloudCustomers = custSnap.val() || {};
-        
+
         const billsSnap = await db.ref('nwh/bills').once('value');
         const billsObj = billsSnap.val() || {};
         Object.entries(billsObj).forEach(([k, b]) => allBillsMap.set(k, { key: k, ...b }));
-        
+
         const pokasSnap = await db.ref('nwh/pokas').once('value');
         const pokasObj = pokasSnap.val() || {};
         Object.entries(pokasObj).forEach(([k, p]) => allPokasMap.set(k, { key: k, ...p }));
-        
+
         forceRenderAll();
         forceRenderPokas();
     } catch(e) {
@@ -444,7 +510,7 @@ async function startDatabaseListeners() {
     }
 
     const custRef = db.ref('nwh/customers');
-    custRef.off(); 
+    custRef.off();
     custRef.on('child_added', s => { cloudCustomers[s.key] = s.val(); scheduleRender(); });
     custRef.on('child_changed', s => { cloudCustomers[s.key] = s.val(); scheduleRender(); });
     custRef.on('child_removed', s => { delete cloudCustomers[s.key]; scheduleRender(); });
@@ -463,21 +529,21 @@ async function startDatabaseListeners() {
 
     const invRef = db.ref('nwh/inventory');
     invRef.off();
-    invRef.on('value',s=>{
-      const val = s.val();
-      if(Array.isArray(val)) inventoryList = val;
-      else if(val && typeof val === 'object') inventoryList = Object.values(val);
-      renderInventory();
-      renderInventoryCatalog();
-      buildCategoryFilters();
-      safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+    invRef.on('value', s => {
+        const val = s.val();
+        if (Array.isArray(val)) inventoryList = val;
+        else if (val && typeof val === 'object') inventoryList = Object.values(val);
+        renderInventory();
+        renderInventoryCatalog();
+        buildCategoryFilters();
+        safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
     });
 }
 
 function startFirebase() {
-  if (!isUnlocked) return;
-  if (typeof firebase !== 'undefined' && firebase.apps) initFB();
-  else setTimeout(startFirebase, 150);
+    if (!isUnlocked) return;
+    if (typeof firebase !== 'undefined' && firebase.apps) initFB();
+    else setTimeout(startFirebase, 150);
 }
 
 // ============================================================
@@ -566,13 +632,16 @@ function recalculateCustomerLedger(custName) {
             b.prevBalance = newPrev;
             b.grandTotal = newGrand;
             b.remaining = newRem;
-            if (b.key && !b.key.startsWith('local_')) {
-                queueDatabaseWrite('nwh/bills/' + b.key, 'update', {
-                    prevBalance: b.prevBalance,
-                    grandTotal: b.grandTotal,
-                    remaining: b.remaining,
-                    paid: b.paid
-                });
+            if (b.key) {
+                allBillsMap.set(b.key, b);
+                if (!b.key.startsWith('local_')) {
+                    queueDatabaseWrite('nwh/bills/' + b.key, 'update', {
+                        prevBalance: b.prevBalance,
+                        grandTotal: b.grandTotal,
+                        remaining: b.remaining,
+                        paid: b.paid
+                    });
+                }
             }
         }
     });
@@ -612,26 +681,27 @@ function openLedgerAdjustmentModal(custName) {
     }
 
     closeModal('bill-modal');
+    scheduleRender();
     alert(`✅ Ledger reconciled! ${custName} balance is now NRS ${targetBal.toLocaleString('en-IN')}.`);
 }
 
 // ============================================================
-// CUSTOMER AUTO-FILL & SEARCH LOGIC
+// CUSTOMER AUTO-FILL, CONTACT PICKER & SEARCH LOGIC
 // ============================================================
 function triggerCustomerAutoFill() {
     const nameEl = document.getElementById('customer-name');
-    if(!nameEl) return;
+    if (!nameEl) return;
     const rawName = nameEl.value.trim();
-    if(!rawName) return;
+    if (!rawName) return;
 
     const searchName = rawName.toLowerCase();
     let matchedKey = null; let cu = null;
 
-    for(let key in cloudCustomers) {
-        if(key.toLowerCase() === searchName) { matchedKey = key; cu = cloudCustomers[key]; break; }
+    for (let key in cloudCustomers) {
+        if (key.toLowerCase() === searchName) { matchedKey = key; cu = cloudCustomers[key]; break; }
     }
 
-    if(cu) {
+    if (cu) {
         document.getElementById('customer-phone').value = cu.phone || '';
         document.getElementById('customer-address').value = cu.address || '';
         if (!editBillKey) {
@@ -642,108 +712,126 @@ function triggerCustomerAutoFill() {
     }
 }
 
-// CRASH-PROOF & AUTO-SAVE CONTACT PICKER (HANDLES ARRAYS PROPERLY)
 async function pickPhoneContact() {
     if (!('contacts' in navigator && 'ContactsManager' in window)) {
-        alert("Contact Picker API is not supported on this browser.");
+        alert("Contact Picker is only supported in Chrome on Android (opened directly, not inside an in-app browser).");
         return;
     }
     try {
-        const contacts = await navigator.contacts.select(['name', 'tel'], { multiple: false });
+        const supported = (typeof navigator.contacts.getProperties === 'function')
+            ? await navigator.contacts.getProperties()
+            : ['name', 'tel'];
+        const props = ['name', 'tel'].filter(p => supported.includes(p));
+        if (props.length === 0) {
+            alert("⚠️ This browser does not allow reading contact names or phone numbers.");
+            return;
+        }
+
+        const contacts = await navigator.contacts.select(props, { multiple: false });
         if (!contacts || contacts.length === 0) {
-            alert("⚠️ No contact data returned by phone. Please try again.");
             return;
         }
 
-        const contact = contacts[0];
-        
-        // Android returns names as strings or arrays; safely extract
-        const rawName = Array.isArray(contact.name) ? contact.name[0] : contact.name;
-        const cName = rawName ? String(rawName).trim() : '';
+        const contact = contacts[0] || {};
+        const nameList = Array.isArray(contact.name) ? contact.name : (contact.name ? [contact.name] : []);
+        const rawName = nameList.find(n => n && String(n).trim() !== '') || '';
+        const cName = sanitizeCustomerKey(rawName);
 
-        // Safely extract the first valid phone number from the returned tel array
         let cPhone = '';
-        const rawTels = Array.isArray(contact.tel) ? contact.tel : (contact.tel ? [contact.tel] : []);
-        for (const t of rawTels) {
-            if (t && String(t).trim() !== '') {
-                cPhone = String(t).replace(/[^0-9+]/g, '');
-                if (cPhone) break;
-            }
+        const telList = Array.isArray(contact.tel) ? contact.tel : (contact.tel ? [contact.tel] : []);
+        for (const t of telList) {
+            const cleaned = String(t || '').replace(/[^0-9+]/g, '');
+            if (cleaned) { cPhone = cleaned; break; }
         }
-        
+
         if (!cName && !cPhone) {
-            alert("⚠️ Selected contact has no readable name or number.");
+            alert("⚠️ Selected contact had no name or number. Make sure Chrome has Contacts permission in Phone Settings.");
             return;
         }
 
-        document.getElementById('customer-name').value = cName;
-        document.getElementById('customer-phone').value = cPhone;
-        triggerCustomerAutoFill();
-        
-        // Auto-save logic
-        if (cName) {
-            const safeName = cName.replace(/[.#$\[\]]/g, ' ').trim();
-            if(!cloudCustomers[safeName]) cloudCustomers[safeName] = { balance: "0", openingBalance: "0" };
-            if(cPhone) cloudCustomers[safeName].phone = cPhone;
-            
-            queueDatabaseWrite('nwh/customers/' + safeName, 'set', cloudCustomers[safeName]);
-            populateCustomerList();
-            
-            const searchBox = document.getElementById('db-search');
-            if (searchBox) {
-                searchBox.placeholder = `✅ ${cName} saved!`;
-                setTimeout(() => { searchBox.placeholder = "🔍 Search cloud database..."; }, 3000);
-            }
+        const finalDisplayName = cName || cPhone;
+
+        let matchedKey = Object.keys(cloudCustomers || {}).find(
+            k => k.toLowerCase() === finalDisplayName.toLowerCase()
+        ) || finalDisplayName;
+
+        if (!cloudCustomers[matchedKey]) {
+            cloudCustomers[matchedKey] = { balance: "0", openingBalance: "0", phone: "", address: "" };
+        }
+        if (cPhone) {
+            cloudCustomers[matchedKey].phone = cPhone;
+        }
+
+        document.getElementById('customer-name').value = matchedKey;
+        document.getElementById('customer-phone').value = cPhone || cloudCustomers[matchedKey].phone || '';
+        document.getElementById('customer-address').value = cloudCustomers[matchedKey].address || '';
+
+        if (!editBillKey) {
+            document.getElementById('prev-balance').value = getCustomerTrueBalance(matchedKey);
+            calc();
+        }
+
+        queueDatabaseWrite('nwh/customers/' + matchedKey, 'set', cloudCustomers[matchedKey]);
+        populateCustomerList();
+        scheduleRender();
+
+        const searchBox = document.getElementById('db-search');
+        if (searchBox) {
+            searchBox.placeholder = `✅ ${matchedKey} imported!`;
+            setTimeout(() => { searchBox.placeholder = "🔍 Search cloud database..."; }, 3000);
         }
         autoSaveState();
     } catch (ex) {
         if (ex && ex.name !== 'AbortError') {
-            alert("⚠️ Contact import error: " + ex.message);
+            alert("⚠️ Contact import failed: " + ex.message + "\nCheck Chrome's Contacts permission in Phone Settings.");
         }
     }
 }
 
 function saveCustomerOnly() {
     const name = document.getElementById('customer-name').value.trim();
-    if(!name) { alert("Enter a customer name first."); return; }
-    const safeName = name.replace(/[.#$\[\]]/g, ' ').trim();
+    if (!name) { alert("Enter a customer name first."); return; }
+    const safeName = sanitizeCustomerKey(name);
     const phone = document.getElementById('customer-phone').value.trim();
     const address = document.getElementById('customer-address').value.trim();
-    
-    if(!cloudCustomers[safeName]) cloudCustomers[safeName] = { balance: "0", openingBalance: "0" };
+
+    if (!cloudCustomers[safeName]) cloudCustomers[safeName] = { balance: "0", openingBalance: "0" };
     cloudCustomers[safeName].phone = phone;
     cloudCustomers[safeName].address = address;
-    
+
+    document.getElementById('customer-name').value = safeName;
     queueDatabaseWrite('nwh/customers/' + safeName, 'set', cloudCustomers[safeName]);
-    alert(`✅ Saved details for ${safeName}`);
     populateCustomerList();
+    scheduleRender();
+    alert(`✅ Saved details for ${safeName}`);
 }
 
 const debouncedSearchDB = debounce(() => {
     const q = document.getElementById('db-search').value.toLowerCase().trim();
     const res = document.getElementById('search-results');
-    if(!q) { res.style.display = 'none'; return; }
-    
+    if (!q) { res.style.display = 'none'; return; }
+
     let html = '';
-    Object.keys(cloudCustomers).forEach(c => {
-        if(c.toLowerCase().includes(q)) {
-            html += `<div class="sr-item" onclick="document.getElementById('customer-name').value='${escapeJsStr(c)}'; triggerCustomerAutoFill(); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';">👤 ${escapeHtmlAttr(c)}</div>`;
+    Object.keys(cloudCustomers || {}).forEach(c => {
+        const phone = String(cloudCustomers[c]?.phone || '');
+        if (c.toLowerCase().includes(q) || (phone && phone.toLowerCase().includes(q))) {
+            html += `<div class="sr-item" onclick="document.getElementById('customer-name').value='${escapeJsStr(c)}'; triggerCustomerAutoFill(); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';"><span>👤 ${escapeHtmlAttr(c)}</span><small style="color:var(--text3)">${escapeHtmlAttr(phone)}</small></div>`;
         }
     });
     allBills.forEach(b => {
-        if(b.invoiceNum.toString().includes(q) || b.customer.toLowerCase().includes(q)) {
+        if (String(b.invoiceNum || '').includes(q) || String(b.customer || '').toLowerCase().includes(q)) {
             html += `<div class="sr-item" onclick="loadBillForEdit('${b.key}'); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';">🧾 Invoice #${escapeHtmlAttr(b.invoiceNum)} - ${escapeHtmlAttr(b.customer)}</div>`;
         }
     });
-    
-    if(html) {
+
+    if (html) {
         res.innerHTML = html;
         res.style.display = 'block';
     } else {
         res.innerHTML = '<div style="padding:10px;text-align:center;color:var(--text3);font-size:0.8rem;">No results found</div>';
         res.style.display = 'block';
     }
-}, 300);
+}, 250);
 
 // ============================================================
 // CATALOG NORMALIZATION & INVENTORY MANAGEMENT
@@ -789,19 +877,19 @@ function renderInventory() {
 
 function renderInventoryCatalog() {
     const container = document.getElementById('catalog-list-container');
-    if(!container) return;
+    if (!container) return;
     const catalog = getNormalizedCatalog();
     if (catalog.length === 0) {
         container.innerHTML = `<div class="empty-state">No items in catalog</div>`;
         return;
     }
     let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Rate</th><th>Action</th></tr></thead><tbody>`;
-    catalog.forEach((it, i) => {
+    catalog.forEach((it) => {
         html += `<tr>
             <td><strong>${escapeHtmlAttr(it.name)}</strong>${it.category ? `<br><span style="font-size:10px;color:var(--text3)">${escapeHtmlAttr(it.category)}</span>` : ''}</td>
             <td>${escapeHtmlAttr(it.code || '—')}</td>
             <td>NRS ${escapeHtmlAttr(it.rate || '—')}</td>
-            <td><button class="btn btn-red btn-sm" onclick="deleteCatalogItem(${i})">🗑️</button></td>
+            <td><button class="btn btn-red btn-sm" onclick="deleteCatalogItem('${escapeJsStr(it.name)}')">🗑️</button></td>
         </tr>`;
     });
     html += `</tbody></table>`;
@@ -814,24 +902,36 @@ function addItemToCatalogFromUI() {
     const rate = document.getElementById('new-item-rate-input').value.trim();
     const cat = document.getElementById('new-item-cat-input').value.trim();
 
-    if(!name) { alert("Garment description is required"); return; }
-    
+    if (!name) { alert("Garment description is required"); return; }
+
     const newItem = { name, code, rate, category: cat };
     inventoryList.push(newItem);
-    
+    safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+    renderInventory();
+    renderInventoryCatalog();
+    buildCategoryFilters();
     queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
-    
+
     document.getElementById('new-item-catalog-input').value = '';
     document.getElementById('new-item-code-input').value = '';
     document.getElementById('new-item-rate-input').value = '';
     document.getElementById('new-item-cat-input').value = '';
-    
+
     alert("✅ Added to catalog");
 }
 
-function deleteCatalogItem(index) {
-    if(confirm("Delete this item from catalog?")) {
-        inventoryList.splice(index, 1);
+function deleteCatalogItem(itemName) {
+    if (!itemName) return;
+    if (confirm(`Delete "${itemName}" from catalog?`)) {
+        const target = itemName.toLowerCase();
+        inventoryList = (inventoryList || []).filter(raw => {
+            const norm = normalizeCatalogItem(raw);
+            return norm && norm.name.toLowerCase() !== target;
+        });
+        safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+        renderInventory();
+        renderInventoryCatalog();
+        buildCategoryFilters();
         queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
     }
 }
@@ -848,7 +948,7 @@ function saveNewItems(items) {
     let changed = false;
     const catalog = getNormalizedCatalog();
     const catalogNames = catalog.map(c => c.name.toLowerCase());
-    
+
     items.forEach(it => {
         if (it.desc && !catalogNames.includes(it.desc.toLowerCase())) {
             inventoryList.push({ name: it.desc, code: it.code || '', rate: it.rate || '', category: '' });
@@ -857,6 +957,10 @@ function saveNewItems(items) {
         }
     });
     if (changed) {
+        safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+        renderInventory();
+        renderInventoryCatalog();
+        buildCategoryFilters();
         queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
     }
 }
@@ -872,7 +976,7 @@ function buildCategoryFilters() {
     const catalog = getNormalizedCatalog();
     const categories = new Set();
     catalog.forEach(it => { if (it.category) categories.add(it.category); });
-    
+
     let filterHtml = '';
     if (categories.size > 0) {
         filterHtml = `<div class="cat-filters">
@@ -882,13 +986,13 @@ function buildCategoryFilters() {
         });
         filterHtml += `</div>`;
     }
-    bar.dataset.filters = filterHtml; 
+    bar.dataset.filters = filterHtml;
 }
 
 function setCategoryFilter(cat, event) {
     if (event) event.preventDefault();
     activeCatFilter = cat;
-    buildCategoryFilters(); 
+    buildCategoryFilters();
     const activeInput = document.activeElement;
     if (activeInput && activeInput.tagName === 'INPUT') {
         updateSuggestions(activeInput);
@@ -913,7 +1017,7 @@ function initSuggestionBar() {
     document.addEventListener('input', (e) => {
         if (isSuggestInput(e.target)) updateSuggestions(e.target);
     });
-    
+
     document.addEventListener('focusout', () => {
         setTimeout(() => {
             if (!document.activeElement || !isSuggestInput(document.activeElement)) bar.style.display = 'none';
@@ -923,8 +1027,8 @@ function initSuggestionBar() {
 
 function updateSuggestions(target) {
     const bar = document.getElementById('suggestion-bar');
-    if(!bar) return;
-    
+    if (!bar) return;
+
     const query = (target.value || '').trim().toLowerCase();
     const isCustomerField = (target.id === 'customer-name' || target.id === 'slip-customer');
 
@@ -939,31 +1043,32 @@ function updateSuggestions(target) {
             btn.className = 's-btn';
             const baki = getCustomerTrueBalance(name);
             btn.innerHTML = `<span>${escapeHtmlAttr(name)}</span>${baki > 0 ? `<small>Due: ${baki}</small>` : ''}`;
-            
+
             btn.onmousedown = (e) => e.preventDefault();
             btn.ontouchstart = (e) => e.preventDefault();
-            
+
             btn.onclick = () => {
                 target.value = name;
                 triggerCustomerAutoFill();
                 document.querySelectorAll('.item-desc').forEach(el => checkAndAutoFillRate(el));
                 bar.style.display = 'none';
+                autoSaveState();
             };
             bar.appendChild(btn);
         });
         bar.style.display = 'flex';
     } else {
-        bar.innerHTML = bar.dataset.filters || ''; 
-        
+        bar.innerHTML = bar.dataset.filters || '';
+
         let catItems = getNormalizedCatalog();
         if (activeCatFilter) {
             catItems = catItems.filter(it => it.category === activeCatFilter);
         }
-        
+
         const filtered = query
             ? catItems.filter(it => it.name.toLowerCase().includes(query) || (it.code && it.code.toLowerCase().includes(query)))
             : catItems;
-            
+
         if (filtered.length === 0 && !activeCatFilter) { bar.style.display = 'none'; return; }
 
         filtered.slice(0, 15).forEach(it => {
@@ -973,14 +1078,16 @@ function updateSuggestions(target) {
             if (it.code) meta.push(it.code);
             if (it.rate) meta.push(`Rs.${it.rate}`);
             btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${meta.length ? `<small>${escapeHtmlAttr(meta.join(' • '))}</small>` : ''}`;
-            
+
             btn.onmousedown = (e) => e.preventDefault();
             btn.ontouchstart = (e) => e.preventDefault();
-            
+
             btn.onclick = () => {
                 target.value = it.name;
                 if (target.classList.contains('item-desc')) checkAndAutoFillRate(target);
+                if (target.classList.contains('poka-desc-inp')) syncPokaCountValue();
                 bar.style.display = 'none';
+                autoSaveState();
             };
             bar.appendChild(btn);
         });
@@ -992,15 +1099,15 @@ function updateSuggestions(target) {
 // LANGUAGE SYSTEM
 // ============================================================
 const STR = {
-  en: { 'New Invoice':'New Invoice', 'Packing Slips':'Packing Slips', 'Bill History':'Bill History','Customer Ledger':'Customer Ledger','Bill To':'Bill To','Items':'Items','Garment Description':'Garment Description','Code':'Code','Qty':'Qty','Rate (NRS)':'Rate (NRS)','Total':'Total','Items Subtotal':'Items Subtotal','Total Poka':'Total Poka','Transport (+)':'Transport (+)','Discount (-)':'Discount (-)','Today\'s Bill NRS':'Today\'s Bill NRS','Purano Baki (+)':'Purano Baki (+)','Jamma Total':'Jamma Total','Nagad Paid (-)':'Nagad Paid (-)','Remaining Baki':'Remaining Baki','Add Row':'Add Row','Clear':'Clear','Preview & Sign':'Preview & Sign','Import from Phone Contacts':'Import from Phone Contacts','Add Item':'Add Item','Loading...':'Loading...','Loading customers...':'Loading customers...','Total Customers':'Total Customers','Total Baki':'Total Baki','Cleared':'Cleared', 'Confirm Payment':'Confirm Payment', 'Notes / Remarks':'Notes / Remarks' },
-  np: { 'New Invoice':'नयाँ बिल', 'Packing Slips':'प्याकिङ स्लिप', 'Bill History':'बिल इतिहास','Customer Ledger':'ग्राहक खाता','Bill To':'बिल दिनु','Items':'सामान','Garment Description':'सामानको विवरण','Code':'कोड','Qty':'संख्या','Rate (NRS)':'दर (रु)','Total':'जम्मा','Items Subtotal':'सामान जम्मा','Total Poka':'जम्मा पोका','Transport (+)':'यातायात (+)','Discount (-)':'छुट (-)','Today\'s Bill NRS':'आजको बिल रु','Purano Baki (+)':'पुरानो बाकी (+)','Jamma Total':'जम्मा कुल','Nagad Paid (-)':'नगद भुक्तान (-)','Remaining Baki':'बाँकी रकम','Add Row':'थप्नुस','Clear':'मेट्नुस','Preview & Sign':'बचत गर्नुस','Import from Phone Contacts':'सम्पर्कबाट आयात','Add Item':'सामान थप्नुस','Loading...':'लोड हुँदैछ...','Loading customers...':'ग्राहक लोड हुँदैछ...','Total Customers':'कुल ग्राहक','Total Baki':'कुल बाकी','Cleared':'चुक्ता', 'Confirm Payment':'भुक्तान पुष्टि', 'Notes / Remarks':'नोट / कैफियत' }
+    en: { 'New Invoice':'New Invoice', 'Packing Slips':'Packing Slips', 'Bill History':'Bill History','Customer Ledger':'Customer Ledger','Bill To':'Bill To','Items':'Items','Garment Description':'Garment Description','Code':'Code','Qty':'Qty','Rate (NRS)':'Rate (NRS)','Total':'Total','Items Subtotal':'Items Subtotal','Total Poka':'Total Poka','Transport (+)':'Transport (+)','Discount (-)':'Discount (-)','Today\'s Bill NRS':'Today\'s Bill NRS','Purano Baki (+)':'Purano Baki (+)','Jamma Total':'Jamma Total','Nagad Paid (-)':'Nagad Paid (-)','Remaining Baki':'Remaining Baki','Add Row':'Add Row','Clear':'Clear','Preview & Sign':'Preview & Sign','Import from Phone Contacts':'Import from Phone Contacts','Add Item':'Add Item','Loading...':'Loading...','Loading customers...':'Loading customers...','Total Customers':'Total Customers','Total Baki':'Total Baki','Cleared':'Cleared', 'Confirm Payment':'Confirm Payment', 'Notes / Remarks':'Notes / Remarks' },
+    np: { 'New Invoice':'नयाँ बिल', 'Packing Slips':'प्याकिङ स्लिप', 'Bill History':'बिल इतिहास','Customer Ledger':'ग्राहक खाता','Bill To':'बिल दिनु','Items':'सामान','Garment Description':'सामानको विवरण','Code':'कोड','Qty':'संख्या','Rate (NRS)':'दर (रु)','Total':'जम्मा','Items Subtotal':'सामान जम्मा','Total Poka':'जम्मा पोका','Transport (+)':'यातायात (+)','Discount (-)':'छुट (-)','Today\'s Bill NRS':'आजको बिल रु','Purano Baki (+)':'पुरानो बाकी (+)','Jamma Total':'जम्मा कुल','Nagad Paid (-)':'नगद भुक्तान (-)','Remaining Baki':'बाँकी रकम','Add Row':'थप्नुस','Clear':'मेट्नुस','Preview & Sign':'बचत गर्नुस','Import from Phone Contacts':'सम्पर्कबाट आयात','Add Item':'सामान थप्नुस','Loading...':'लोड हुँदैछ...','Loading customers...':'ग्राहक लोड हुँदैछ...','Total Customers':'कुल ग्राहक','Total Baki':'कुल बाकी','Cleared':'चुक्ता', 'Confirm Payment':'भुक्तान पुष्टि', 'Notes / Remarks':'नोट / कैफियत' }
 };
 
-function applyLang() { document.querySelectorAll('.L[data-k]').forEach(el => { const k=el.getAttribute('data-k'); if(STR[lang][k]) el.textContent=STR[lang][k]; }); }
+function applyLang() { document.querySelectorAll('.L[data-k]').forEach(el => { const k = el.getAttribute('data-k'); if (STR[lang][k]) el.textContent = STR[lang][k]; }); }
 function toggleLang() {
-  lang = lang==='en'?'np':'en';
-  document.getElementById('lang-btn').textContent = lang==='en'?'नेपाली':'English';
-  applyLang(); renderHistory(); renderLedger();
+    lang = lang === 'en' ? 'np' : 'en';
+    document.getElementById('lang-btn').textContent = lang === 'en' ? 'नेपाली' : 'English';
+    applyLang(); renderHistory(); renderLedger();
 }
 
 // ============================================================
@@ -1028,28 +1135,29 @@ const ND = [
 [2090,[31,31,32,32,31,30,30,29,30,29,30,30]], [2091,[31,32,31,32,31,30,30,30,29,29,30,31]], [2092,[31,31,31,32,31,30,30,30,29,30,29,31]], [2093,[31,31,32,31,31,31,30,29,30,29,30,30]], [2094,[31,31,32,32,31,30,30,29,30,29,30,30]],
 [2095,[31,32,31,32,31,30,30,30,29,29,30,31]], [2096,[31,31,31,32,31,30,30,30,29,30,29,31]], [2097,[31,31,32,31,31,31,30,29,30,29,30,30]], [2098,[31,31,32,32,31,30,30,29,30,29,30,30]], [2099,[31,32,31,32,31,30,30,30,29,29,30,31]]
 ];
-const NM=['बैशाख','जेठ','असार','श्रावण','भाद्र','आश्विन','कार्तिक','मंसिर','पौष','माघ','फाल्गुन','चैत्र'];
+const NM = ['बैशाख','जेठ','असार','श्रावण','भाद्र','आश्विन','कार्तिक','मंसिर','पौष','माघ','फाल्गुन','चैत्र'];
 let selCalY = 2080, selCalM = 1, selCalD = 1;
 
-function adToBS(y,m,d){
-  const ref = Date.UTC(1943, 3, 14);
-  const inp = Date.UTC(y, m-1, d);
-  let days = Math.round((inp - ref) / 86400000);
-  for(let i=0; i<ND.length; i++){
-    const[yr,mo]=ND[i];
-    for(let j=0; j<12; j++){
-      if(days < mo[j]) return {year:yr, month:j+1, day:days+1, monthName:NM[j]};
-      days -= mo[j];
+function adToBS(y, m, d) {
+    const ref = Date.UTC(1943, 3, 14);
+    const inp = Date.UTC(y, m - 1, d);
+    let days = Math.round((inp - ref) / 86400000);
+    for (let i = 0; i < ND.length; i++) {
+        const [yr, mo] = ND[i];
+        for (let j = 0; j < 12; j++) {
+            if (days < mo[j]) return { year: yr, month: j + 1, day: days + 1, monthName: NM[j] };
+            days -= mo[j];
+        }
     }
-  } return null;
+    return null;
 }
 function bsToAd(bsY, bsM, bsD) {
     let days = 0;
-    for(let i=0; i<ND.length; i++) {
-        if(ND[i][0] < bsY) {
-            for(let j=0; j<12; j++) days += ND[i][1][j];
-        } else if(ND[i][0] === bsY) {
-            for(let j=0; j<bsM-1; j++) days += ND[i][1][j];
+    for (let i = 0; i < ND.length; i++) {
+        if (ND[i][0] < bsY) {
+            for (let j = 0; j < 12; j++) days += ND[i][1][j];
+        } else if (ND[i][0] === bsY) {
+            for (let j = 0; j < bsM - 1; j++) days += ND[i][1][j];
             break;
         }
     }
@@ -1059,11 +1167,11 @@ function bsToAd(bsY, bsM, bsD) {
 }
 function getBsMonthStartDayOfWeek(bsY, bsM) {
     let days = 0;
-    for(let i=0; i<ND.length; i++) {
-        if(ND[i][0] < bsY) {
-            for(let j=0; j<12; j++) days += ND[i][1][j];
-        } else if(ND[i][0] === bsY) {
-            for(let j=0; j<bsM-1; j++) days += ND[i][1][j];
+    for (let i = 0; i < ND.length; i++) {
+        if (ND[i][0] < bsY) {
+            for (let j = 0; j < 12; j++) days += ND[i][1][j];
+        } else if (ND[i][0] === bsY) {
+            for (let j = 0; j < bsM - 1; j++) days += ND[i][1][j];
             break;
         }
     }
@@ -1071,47 +1179,61 @@ function getBsMonthStartDayOfWeek(bsY, bsM) {
 }
 
 function updateBSDate() {
-  const adValInput = document.getElementById('current-date-ad');
-  if(!adValInput) return;
-  const adVal = adValInput.value;
-  if(!adVal) { document.getElementById('bs-date-inp').value = ''; return; }
-  const [y,m,d] = adVal.split('-').map(Number);
-  const bsData = adToBS(y,m,d);
-  if(bsData) {
-      selCalY = bsData.year; selCalM = bsData.month; selCalD = bsData.day;
-      document.getElementById('bs-date-inp').value = `📅 ${bsData.day} ${bsData.monthName} ${bsData.year}`;
-      const popup = document.getElementById('np-cal-popup');
-      if(popup && popup.style.display === 'block') {
-          document.getElementById('np-cal-y').value = selCalY;
-          document.getElementById('np-cal-m').value = selCalM;
-          renderNpCal();
-      }
-  }
+    const adValInput = document.getElementById('current-date-ad');
+    if (!adValInput) return;
+    const adVal = adValInput.value;
+    if (!adVal) { document.getElementById('bs-date-inp').value = ''; return; }
+    const [y, m, d] = adVal.split('-').map(Number);
+    const bsData = adToBS(y, m, d);
+    if (bsData) {
+        selCalY = bsData.year; selCalM = bsData.month; selCalD = bsData.day;
+        document.getElementById('bs-date-inp').value = `📅 ${bsData.day} ${bsData.monthName} ${bsData.year}`;
+        const popup = document.getElementById('np-cal-popup');
+        if (popup && popup.style.display === 'block') {
+            document.getElementById('np-cal-y').value = selCalY;
+            document.getElementById('np-cal-m').value = selCalM;
+            renderNpCal();
+        }
+    }
 }
 
 function populateCustomerList() {
     const list = document.getElementById('customer-list');
-    if(!list) return;
-    list.innerHTML = '';
-    Object.keys(cloudCustomers || {}).forEach(name => {
-        let option = document.createElement('option');
-        option.value = name;
-        list.appendChild(option);
-    });
+    if (list) {
+        list.innerHTML = '';
+        Object.keys(cloudCustomers || {}).sort().forEach(name => {
+            const option = document.createElement('option');
+            option.value = name;
+            list.appendChild(option);
+        });
+    }
+    const tList = document.getElementById('transport-list');
+    if (tList) {
+        const transports = new Set();
+        (allBills || []).forEach(b => { if (b && b.transportName) transports.add(b.transportName.trim()); });
+        (allPokas || []).forEach(p => { if (p && p.transport) transports.add(p.transport.trim()); });
+        tList.innerHTML = '';
+        Array.from(transports).sort().forEach(t => {
+            const option = document.createElement('option');
+            option.value = t;
+            tList.appendChild(option);
+        });
+    }
 }
+
 function initNpCal() {
     const ySel = document.getElementById('np-cal-y');
-    if(!ySel) return;
+    if (!ySel) return;
     ySel.innerHTML = '';
-    for(let i=0; i<ND.length; i++) ySel.innerHTML += `<option value="${ND[i][0]}">${ND[i][0]}</option>`;
+    for (let i = 0; i < ND.length; i++) ySel.innerHTML += `<option value="${ND[i][0]}">${ND[i][0]}</option>`;
     const mSel = document.getElementById('np-cal-m');
     mSel.innerHTML = '';
-    NM.forEach((m, i) => mSel.innerHTML += `<option value="${i+1}">${m}</option>`);
+    NM.forEach((m, i) => mSel.innerHTML += `<option value="${i + 1}">${m}</option>`);
 
     document.addEventListener('click', function(e) {
         const popup = document.getElementById('np-cal-popup');
         const inp = document.getElementById('bs-date-inp');
-        if(popup && popup.style.display === 'block' && !popup.contains(e.target) && e.target !== inp) {
+        if (popup && popup.style.display === 'block' && !popup.contains(e.target) && e.target !== inp) {
             popup.style.display = 'none';
         }
     });
@@ -1120,8 +1242,8 @@ function initNpCal() {
 function toggleNpCal() {
     const popup = document.getElementById('np-cal-popup');
     const inp = document.getElementById('bs-date-inp');
-    if(!popup || !inp) return;
-    if(popup.style.display === 'block') { popup.style.display = 'none'; } 
+    if (!popup || !inp) return;
+    if (popup.style.display === 'block') { popup.style.display = 'none'; }
     else {
         document.getElementById('np-cal-y').value = selCalY;
         document.getElementById('np-cal-m').value = selCalM;
@@ -1140,14 +1262,14 @@ function toggleNpCal() {
 function prevNpMonth() {
     let m = parseInt(document.getElementById('np-cal-m').value, 10);
     let y = parseInt(document.getElementById('np-cal-y').value, 10);
-    if(m === 1) { m = 12; y--; } else { m--; }
-    if(y >= 2000) { document.getElementById('np-cal-m').value = m; document.getElementById('np-cal-y').value = y; renderNpCal(); }
+    if (m === 1) { m = 12; y--; } else { m--; }
+    if (y >= 2000) { document.getElementById('np-cal-m').value = m; document.getElementById('np-cal-y').value = y; renderNpCal(); }
 }
 function nextNpMonth() {
     let m = parseInt(document.getElementById('np-cal-m').value, 10);
     let y = parseInt(document.getElementById('np-cal-y').value, 10);
-    if(m === 12) { m = 1; y++; } else { m++; }
-    if(y <= 2099) { document.getElementById('np-cal-m').value = m; document.getElementById('np-cal-y').value = y; renderNpCal(); }
+    if (m === 12) { m = 1; y++; } else { m++; }
+    if (y <= 2099) { document.getElementById('np-cal-m').value = m; document.getElementById('np-cal-y').value = y; renderNpCal(); }
 }
 function renderNpCal() {
     const y = parseInt(document.getElementById('np-cal-y').value, 10);
@@ -1155,19 +1277,19 @@ function renderNpCal() {
     const startDow = getBsMonthStartDayOfWeek(y, m);
     let totalDays = 30;
     const yData = ND.find(d => d[0] === y);
-    if(yData) totalDays = yData[1][m-1];
+    if (yData) totalDays = yData[1][m - 1];
     let html = '';
-    for(let i=0; i<startDow; i++) html += `<div class="np-day empty"></div>`;
-    for(let d=1; d<=totalDays; d++) {
+    for (let i = 0; i < startDow; i++) html += `<div class="np-day empty"></div>`;
+    for (let d = 1; d <= totalDays; d++) {
         let isSel = (d === selCalD && y === selCalY && m === selCalM);
-        html += `<div class="np-day ${isSel?'active':''}" onclick="selectNpDate(${y},${m},${d})">${d}</div>`;
+        html += `<div class="np-day ${isSel ? 'active' : ''}" onclick="selectNpDate(${y},${m},${d})">${d}</div>`;
     }
     const grid = document.getElementById('np-cal-grid');
-    if(grid) grid.innerHTML = html;
+    if (grid) grid.innerHTML = html;
 }
 function selectNpDate(y, m, d) {
     selCalY = y; selCalM = m; selCalD = d;
-    document.getElementById('bs-date-inp').value = `📅 ${d} ${NM[m-1]} ${y}`;
+    document.getElementById('bs-date-inp').value = `📅 ${d} ${NM[m - 1]} ${y}`;
     document.getElementById('np-cal-popup').style.display = 'none';
     const adDate = bsToAd(y, m, d);
     const mm = String(adDate.getUTCMonth() + 1).padStart(2, '0');
@@ -1186,47 +1308,60 @@ window.onload = async function() {
     initSuggestionBar();
     syncQueue = await loadOutboxFromIDB();
 
-    if(document.getElementById('current-date-ad')) document.getElementById('current-date-ad').value = todayStr;
-    if(document.getElementById('cash-paid-date')) document.getElementById('cash-paid-date').value = todayStr;
-    if(document.getElementById('slip-date')) document.getElementById('slip-date').value = todayStr;
-    if(document.getElementById('slip-ref')) document.getElementById('slip-ref').value = 'PK-' + Math.floor(1000 + Math.random() * 9000);
-    if(document.getElementById('invoice-number')) document.getElementById('invoice-number').innerText = cloudNextInvoice;
+    const cachedInv = safeGetLocal('nwh_inventory');
+    if (cachedInv) {
+        try {
+            const parsed = JSON.parse(cachedInv);
+            if (Array.isArray(parsed)) {
+                inventoryList = parsed;
+                renderInventory();
+                renderInventoryCatalog();
+                buildCategoryFilters();
+            }
+        } catch(e) {}
+    }
+
+    if (document.getElementById('current-date-ad')) document.getElementById('current-date-ad').value = todayStr;
+    if (document.getElementById('cash-paid-date')) document.getElementById('cash-paid-date').value = todayStr;
+    if (document.getElementById('slip-date')) document.getElementById('slip-date').value = todayStr;
+    if (document.getElementById('slip-ref')) document.getElementById('slip-ref').value = 'PK-' + Math.floor(1000 + Math.random() * 9000);
+    if (document.getElementById('invoice-number')) document.getElementById('invoice-number').innerText = cloudNextInvoice;
 
     updateBSDate();
     addRow();
     addNoteRow();
-    addPokaGroup();
+    addPokaGroup(null, '', true);
     clearSignature();
 
     try { if (sessionStorage.getItem('rkp_unlocked') === '1') unlockAppSession(); } catch (e) {}
 };
 
-function toggleDark(){
-    const h=document.documentElement,d=h.getAttribute('data-theme')==='dark';
-    h.setAttribute('data-theme',d?'light':'dark');
-    document.getElementById('dark-btn').innerText=d?'🌙':'☀️';
+function toggleDark() {
+    const h = document.documentElement, d = h.getAttribute('data-theme') === 'dark';
+    h.setAttribute('data-theme', d ? 'light' : 'dark');
+    document.getElementById('dark-btn').innerText = d ? '🌙' : '☀️';
 }
-function switchTab(name){
-    document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
-    document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
-    document.getElementById('panel-'+name).classList.add('active');
-    document.getElementById('tab-'+name).classList.add('active');
-    if(name==='ledger') renderLedger(true);
-    if(name==='history') renderHistory();
-    if(name==='packing') renderPokaHistory();
-    if(name==='inventory') renderInventoryCatalog();
+function switchTab(name) {
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.getElementById('panel-' + name).classList.add('active');
+    document.getElementById('tab-' + name).classList.add('active');
+    if (name === 'ledger') renderLedger(true);
+    if (name === 'history') renderHistory();
+    if (name === 'packing') renderPokaHistory();
+    if (name === 'inventory') renderInventoryCatalog();
 }
-function filterHistory(){
-  const qEl = document.getElementById('history-search'); if(!qEl) return;
-  const q = qEl.value.toLowerCase();
-  const rows = document.querySelectorAll('#history-container .h-table tbody tr');
-  rows.forEach(r => { r.style.display = r.innerText.toLowerCase().includes(q) ? '' : 'none'; });
+function filterHistory() {
+    const qEl = document.getElementById('history-search'); if (!qEl) return;
+    const q = qEl.value.toLowerCase();
+    const rows = document.querySelectorAll('#history-container .h-table tbody tr');
+    rows.forEach(r => { r.style.display = r.innerText.toLowerCase().includes(q) ? '' : 'none'; });
 }
-function filterLedger(){
-  const qEl = document.getElementById('ledger-search'); if(!qEl) return;
-  const q = qEl.value.toLowerCase();
-  const cards = document.querySelectorAll('#ledger-container .ledger-card');
-  cards.forEach(c => { c.style.display = c.innerText.toLowerCase().includes(q) ? '' : 'none'; });
+function filterLedger() {
+    const qEl = document.getElementById('ledger-search'); if (!qEl) return;
+    const q = qEl.value.toLowerCase();
+    const cards = document.querySelectorAll('#ledger-container .ledger-card');
+    cards.forEach(c => { c.style.display = c.innerText.toLowerCase().includes(q) ? '' : 'none'; });
 }
 
 // ============================================================
@@ -1234,9 +1369,26 @@ function filterLedger(){
 // ============================================================
 let scannerStream = null;
 let scannerInterval = null;
+let _audioCtx = null;
 
-const BEEP_AUDIO = new Audio('data:audio/wav;base64,UklGRl9vT19XQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YU9vT18AAAAA...');
-function playScanBeep() { try { BEEP_AUDIO.cloneNode().play(); } catch(e){} }
+function playScanBeep() {
+    try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!_audioCtx) _audioCtx = new AudioCtx();
+        if (_audioCtx.state === 'suspended') _audioCtx.resume();
+        const osc = _audioCtx.createOscillator();
+        const gain = _audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(1046.5, _audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.15, _audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, _audioCtx.currentTime + 0.12);
+        osc.connect(gain);
+        gain.connect(_audioCtx.destination);
+        osc.start();
+        osc.stop(_audioCtx.currentTime + 0.12);
+    } catch (e) {}
+}
 
 async function openBarcodeScanner() {
     const modal = document.getElementById('scanner-modal');
@@ -1263,10 +1415,10 @@ async function openBarcodeScanner() {
                         const now = Date.now();
                         if (rawCode !== lastScannedCode || (now - lastScanTime > 2000)) {
                             playScanBeep();
-                            handleScannedCode(rawCode, false); 
+                            handleScannedCode(rawCode, false);
                             lastScannedCode = rawCode;
                             lastScanTime = now;
-                            status.innerHTML = `<span style="color:var(--green)">✅ Scanned: ${rawCode} (Added)</span>`;
+                            status.innerHTML = `<span style="color:var(--green)">✅ Scanned: ${escapeHtmlAttr(rawCode)} (Added)</span>`;
                             setTimeout(() => { if (status.innerHTML.includes('Scanned:')) status.innerText = 'Ready for next item...'; }, 1500);
                         }
                     }
@@ -1332,9 +1484,9 @@ function collapseAllPokas() {
     document.querySelectorAll('details.poka-card-wrapper').forEach(p => p.removeAttribute('open'));
 }
 
-function addPokaGroup(items = null, vatVal = '') {
+function addPokaGroup(items = null, vatVal = '', silent = false) {
     const container = document.getElementById('poka-groups-container');
-    if(!container) return;
+    if (!container) return;
     collapseAllPokas();
 
     const currentId = Date.now() + Math.random().toString(36).substring(2, 7);
@@ -1364,8 +1516,8 @@ function addPokaGroup(items = null, vatVal = '') {
         items.forEach(it => {
             let form = it.formula || ''; let mult = '10';
             if (form.includes('×')) {
-               const parts = form.split('×');
-               form = parts[0].replace(/[() ]/g, ''); mult = parts[1].trim();
+                const parts = form.split('×');
+                form = parts[0].replace(/[() ]/g, ''); mult = parts[1].trim();
             }
             addPokaItemRow(currentId, it.desc || '', form, mult);
         });
@@ -1373,22 +1525,22 @@ function addPokaGroup(items = null, vatVal = '') {
         addPokaItemRow(currentId);
     }
     renumberPokaGroups();
-    throttledAutoSave();
+    if (!silent) throttledAutoSave();
 }
 
-function addPokaItemRow(pokaId, desc='', formula='', mult='10') {
+function addPokaItemRow(pokaId, desc = '', formula = '', mult = '10') {
     const tbody = document.getElementById(`poka-items-tbody-${pokaId}`);
-    if(!tbody) return;
+    if (!tbody) return;
     const div = document.createElement('div');
     div.className = 'poka-item-row';
     div.style = "background:var(--surface2); padding:12px; border-radius:10px; border:1px solid var(--border);";
     div.innerHTML = `
         <div style="display:flex; justify-content:space-between; margin-bottom:10px; gap:10px;">
-            <input type="text" class="inp poka-desc-inp" placeholder="Type Garment Description..." value="${escapeHtmlAttr(desc)}" list="inventory-list" style="flex:1; font-weight:600; font-size:0.9rem; padding:10px;" oninput="throttledAutoSave()">
+            <input type="text" class="inp poka-desc-inp" placeholder="Type Garment Description..." value="${escapeHtmlAttr(desc)}" list="inventory-list" style="flex:1; font-weight:600; font-size:0.9rem; padding:10px;" oninput="syncPokaCountValue(); throttledAutoSave();">
             <button class="del-row" onclick="this.closest('.poka-item-row').remove(); syncPokaCountValue(); throttledAutoSave();" style="padding:8px 14px; font-size:1rem; background:#fee2e2; color:#991b1b; border-radius:8px; border:none; cursor:pointer;">✕</button>
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
-            <input type="text" class="inp poka-formula-inp" placeholder="e.g. 11+13+5" value="${escapeHtmlAttr(formula)}" oninput="evaluatePokaRowSum(this); throttledAutoSave();" style="flex:2; font-family:'Plus Jakarta Sans', sans-serif; font-size:1rem; font-weight:600; padding:10px;">
+            <input type="text" class="inp poka-formula-inp" placeholder="e.g. 11+13+5" value="${escapeHtmlAttr(formula)}" oninput="evaluatePokaRowSum(this); syncPokaCountValue(); throttledAutoSave();" style="flex:2; font-family:'Plus Jakarta Sans', sans-serif; font-size:1rem; font-weight:600; padding:10px;">
             <span style="font-size:1.2rem; color:var(--text3); font-weight:bold;">×</span>
             <input type="number" class="inp poka-mult-inp" value="${escapeHtmlAttr(mult)}" oninput="evaluatePokaRowSum(this); throttledAutoSave();" style="flex:1; max-width:70px; font-family:'Plus Jakarta Sans', sans-serif; font-size:1rem; font-weight:600; padding:10px; text-align:center;">
             <div style="min-width:65px; text-align:right;">
@@ -1397,18 +1549,18 @@ function addPokaItemRow(pokaId, desc='', formula='', mult='10') {
         </div>
     `;
     tbody.appendChild(div);
-    if(formula) evaluatePokaRowSum(div.querySelector('.poka-formula-inp'));
+    if (formula) evaluatePokaRowSum(div.querySelector('.poka-formula-inp'));
 }
 
 function evaluatePokaRowSum(inputElement) {
     const row = inputElement.closest('.poka-item-row');
-    if(!row) return;
+    if (!row) return;
     const formulaVal = row.querySelector('.poka-formula-inp').value;
     const multVal = parseFloat(row.querySelector('.poka-mult-inp').value) || 1;
     const outputSpan = row.querySelector('.poka-row-sum-output');
 
     let clean = formulaVal.replace(/[^0-9+\-*/().]/g, '').replace(/\b0+(\d+)/g, '$1').replace(/[+\-*/.]+$/, '');
-    if(!clean) { outputSpan.innerText = '0'; return; }
+    if (!clean) { outputSpan.innerText = '0'; return; }
 
     try {
         let baseSum = new Function('return (' + clean + ')')();
@@ -1421,7 +1573,7 @@ function evaluatePokaRowSum(inputElement) {
 
 function removePokaGroup(id) {
     const el = document.getElementById(`poka-wrapper-${id}`);
-    if(el) { el.remove(); renumberPokaGroups(); throttledAutoSave(); }
+    if (el) { el.remove(); renumberPokaGroups(); throttledAutoSave(); }
 }
 
 function renumberPokaGroups() {
@@ -1434,9 +1586,17 @@ function renumberPokaGroups() {
 }
 
 function syncPokaCountValue() {
-    const elements = document.querySelectorAll('.poka-card-wrapper');
+    let activeGroups = 0;
+    document.querySelectorAll('.poka-card-wrapper').forEach(group => {
+        const hasContent = Array.from(group.querySelectorAll('.poka-item-row')).some(row => {
+            const d = (row.querySelector('.poka-desc-inp')?.value || '').trim();
+            const f = (row.querySelector('.poka-formula-inp')?.value || '').trim();
+            return d !== '' || f !== '';
+        });
+        if (hasContent) activeGroups++;
+    });
     const input = document.getElementById('total-poka');
-    if(input) input.value = elements.length > 0 ? elements.length : '';
+    if (input) input.value = activeGroups > 0 ? activeGroups : '';
 }
 
 function savePokaDraft() {
@@ -1454,40 +1614,44 @@ function savePokaDraft() {
             const formula = row.querySelector('.poka-formula-inp').value.trim();
             const mult = row.querySelector('.poka-mult-inp').value.trim();
             const sum = row.querySelector('.poka-row-sum-output').innerText;
-            if(desc || formula) {
+            if (desc || formula) {
                 let displayFormula = formula;
                 if (mult && mult !== '1') displayFormula = `(${formula}) × ${mult}`;
                 pItems.push({ desc: desc || 'Garment Item', formula: displayFormula, total: sum });
             }
         });
-        if(pItems.length > 0) structuredPokas.push({ pokaNum: index + 1, vat: pVat, items: pItems });
+        if (pItems.length > 0) structuredPokas.push({ pokaNum: index + 1, vat: pVat, items: pItems });
     });
-    if(structuredPokas.length === 0) { alert("Please add at least one item before saving."); return; }
+    if (structuredPokas.length === 0) { alert("Please add at least one item before saving."); return; }
 
     const pokaKey = generateOfflinePushKey('nwh/pokas');
-    queueDatabaseWrite('nwh/pokas/' + pokaKey, 'set', { customer, transport, ref, date, vatBillNo, pokaDetails: structuredPokas, totalPoka: structuredPokas.length });
+    const pokaData = { customer, transport, ref, date, vatBillNo, pokaDetails: structuredPokas, totalPoka: structuredPokas.length };
+    allPokasMap.set(pokaKey, { key: pokaKey, ...pokaData });
+    queueDatabaseWrite('nwh/pokas/' + pokaKey, 'set', pokaData);
+    schedulePokaRender();
+
     alert(`✅ Packing Slip Draft saved!`);
     clearAutoSave();
-    
+
     document.getElementById('poka-groups-container').innerHTML = '';
     document.getElementById('slip-ref').value = 'PK-' + Math.floor(1000 + Math.random() * 9000);
     document.getElementById('slip-customer').value = '';
     if (document.getElementById('slip-transport')) document.getElementById('slip-transport').value = '';
     if (document.getElementById('slip-vat')) document.getElementById('slip-vat').value = '';
-    addPokaGroup();
+    addPokaGroup(null, '', true);
 }
 
 function renderPokaHistory() {
     const c = document.getElementById('saved-pokas-container');
-    if(!c) return;
-    if(!allPokas.length) { c.innerHTML = `<div class="empty-state"><div class="icon">📁</div><div class="L">No saved drafts</div></div>`; return; }
+    if (!c) return;
+    if (!allPokas.length) { c.innerHTML = `<div class="empty-state"><div class="icon">📁</div><div class="L">No saved drafts</div></div>`; return; }
 
     const frag = document.createDocumentFragment();
     const table = document.createElement('table'); table.className = 'h-table';
     table.innerHTML = `<thead><tr><th>Date & Ref</th><th>Customer / Transport</th><th>Bundles</th><th>Actions</th></tr></thead>`;
     const tbody = document.createElement('tbody');
     allPokas.forEach(p => {
-        if(!p) return;
+        if (!p) return;
         const tr = document.createElement('tr');
         tr.innerHTML = `
             <td><strong style="color:var(--accent);">${escapeHtmlAttr(p.ref || 'N/A')}</strong><br><span style="font-size:10px">${escapeHtmlAttr(p.date || '')}</span></td>
@@ -1505,7 +1669,7 @@ function renderPokaHistory() {
 
 function loadPokaDraft(key) {
     const p = allPokas.find(x => x && x.key === key);
-    if(!p) return;
+    if (!p) return;
     document.getElementById('slip-customer').value = p.customer !== 'Walk-in / Unknown' ? p.customer : '';
     if (document.getElementById('slip-transport')) document.getElementById('slip-transport').value = p.transport || '';
     document.getElementById('slip-ref').value = p.ref || '';
@@ -1513,16 +1677,23 @@ function loadPokaDraft(key) {
     if (document.getElementById('slip-vat')) document.getElementById('slip-vat').value = p.vatBillNo || '';
 
     document.getElementById('poka-groups-container').innerHTML = '';
-    if(p.pokaDetails && p.pokaDetails.length > 0) {
-        p.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || ''));
-    } else { addPokaGroup(); }
+    if (p.pokaDetails && p.pokaDetails.length > 0) {
+        p.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || '', true));
+    } else { addPokaGroup(null, '', true); }
     if (p.customer && p.customer !== 'Walk-in / Unknown') {
         document.getElementById('customer-name').value = p.customer; triggerCustomerAutoFill();
     }
     if (p.transport && document.getElementById('transport-name')) document.getElementById('transport-name').value = p.transport;
+    throttledAutoSave();
 }
 
-function deletePokaDraft(key) { if(confirm("Are you sure you want to delete this Poka draft?")) queueDatabaseWrite('nwh/pokas/' + key, 'remove', null); }
+function deletePokaDraft(key) {
+    if (confirm("Are you sure you want to delete this Poka draft?")) {
+        allPokasMap.delete(key);
+        queueDatabaseWrite('nwh/pokas/' + key, 'remove', null);
+        schedulePokaRender();
+    }
+}
 
 function syncPokasToInvoice() {
     const vatList = []; const aggregatedMap = new Map();
@@ -1554,7 +1725,7 @@ function syncPokasToInvoice() {
     let addedCount = 0;
     aggregatedMap.forEach(({ desc, qty }) => {
         const emptyRow = Array.from(document.querySelectorAll('#invoice-items tr')).find(
-            r => !r.querySelector('.item-desc').value.trim() && (parseFloat(r.querySelector('.qty').value)||0) === 0
+            r => !r.querySelector('.item-desc').value.trim() && (parseFloat(r.querySelector('.qty').value) || 0) === 0
         );
         if (emptyRow) {
             emptyRow.dataset.fromPoka = 'true';
@@ -1593,16 +1764,16 @@ function syncPokasToInvoice() {
 // ============================================================
 function checkAndAutoFillRate(inputElement) {
     const row = inputElement.closest('tr');
-    if(!row) return;
+    if (!row) return;
     const desc = inputElement.value.trim().toLowerCase();
     const catalog = getNormalizedCatalog();
     const matched = catalog.find(c => c.name.toLowerCase() === desc);
-    
+
     if (matched) {
         const rateInp = row.querySelector('.rate');
         const codeInp = row.querySelector('.item-code');
-        if(matched.rate && !rateInp.value) rateInp.value = matched.rate;
-        if(matched.code && !codeInp.value) codeInp.value = matched.code;
+        if (matched.rate && !rateInp.value) rateInp.value = matched.rate;
+        if (matched.code && !codeInp.value) codeInp.value = matched.code;
         calc();
     }
 }
@@ -1611,22 +1782,22 @@ function manualRateOverride(inputElement) {
     calc();
 }
 
-function addRow(desc='',qty='',rate='',code=''){
-  const tbody = document.getElementById('invoice-items'); if(!tbody) return;
-  const tr = document.createElement('tr');
-  tr.innerHTML=`<td><input type="text" class="ti item-desc" placeholder="Type item..." value="${escapeHtmlAttr(desc)}" list="inventory-list" oninput="checkAndAutoFillRate(this); throttledAutoSave();"></td>
-    <td><input type="text" class="ti r item-code" placeholder="—" value="${escapeHtmlAttr(code)}" style="text-align:center;" oninput="throttledAutoSave()"></td>
-    <td><input type="number" class="ti r qty" placeholder="0" min="0" value="${escapeHtmlAttr(qty)}" oninput="calc(); throttledAutoSave();"></td>
-    <td style="position:relative;"><input type="number" class="ti r rate" placeholder="0" min="0" value="${escapeHtmlAttr(rate)}" oninput="manualRateOverride(this); throttledAutoSave();"></td>
-    <td class="amount">0</td>
-    <td class="no-print"><button class="del-row" onclick="this.closest('tr').remove();calc();throttledAutoSave();">✕</button></td>`;
-  tbody.appendChild(tr);
-  if(qty || rate) calc();
+function addRow(desc = '', qty = '', rate = '', code = '') {
+    const tbody = document.getElementById('invoice-items'); if (!tbody) return;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><input type="text" class="ti item-desc" placeholder="Type item..." value="${escapeHtmlAttr(desc)}" list="inventory-list" oninput="checkAndAutoFillRate(this); throttledAutoSave();"></td>
+        <td><input type="text" class="ti r item-code" placeholder="—" value="${escapeHtmlAttr(code)}" style="text-align:center;" oninput="throttledAutoSave()"></td>
+        <td><input type="number" class="ti r qty" placeholder="0" min="0" value="${escapeHtmlAttr(qty)}" oninput="calc(); throttledAutoSave();"></td>
+        <td style="position:relative;"><input type="number" class="ti r rate" placeholder="0" min="0" value="${escapeHtmlAttr(rate)}" oninput="manualRateOverride(this); throttledAutoSave();"></td>
+        <td class="amount">0</td>
+        <td class="no-print"><button class="del-row" onclick="this.closest('tr').remove();calc();throttledAutoSave();">✕</button></td>`;
+    tbody.appendChild(tr);
+    if (qty || rate) calc();
 }
 
 function addNoteRow(date = '', text = '') {
     const c = document.getElementById('notes-container');
-    if(!c) return;
+    if (!c) return;
     const row = document.createElement('div');
     row.className = 'note-row';
     row.style = 'display:flex; gap:8px; margin-bottom:8px; align-items:center;';
@@ -1638,55 +1809,65 @@ function addNoteRow(date = '', text = '') {
     c.appendChild(row);
 }
 
-function calc(){
-  let sub=0;
-  document.querySelectorAll('#invoice-items tr').forEach(r=>{
-    const q=parseFloat(r.querySelector('.qty').value)||0;
-    const rt=parseFloat(r.querySelector('.rate').value)||0;
-    const a=q*rt;
-    r.querySelector('.amount').innerText=Math.round(a).toLocaleString('en-IN');
-    sub+=a;
-  });
-  document.getElementById('items-total').innerText=Math.round(sub).toLocaleString('en-IN');
-  const tr=parseFloat(document.getElementById('transport-expense').value)||0;
-  const disc=parseFloat(document.getElementById('discount-amount').value)||0;
-  const cb=(sub+tr)-disc;
-  document.getElementById('current-bill').innerText=Math.round(cb).toLocaleString('en-IN');
-  const pb=parseFloat(document.getElementById('prev-balance').value)||0;
-  const gt=cb+pb;
-  document.getElementById('grand-total').innerText=Math.round(gt).toLocaleString('en-IN');
-  const cp=parseFloat(document.getElementById('cash-paid').value)||0;
-  document.getElementById('remaining-balance').innerText=Math.round(gt-cp).toLocaleString('en-IN');
+function calc() {
+    let sub = 0;
+    document.querySelectorAll('#invoice-items tr').forEach(r => {
+        const q = parseFloat(r.querySelector('.qty').value) || 0;
+        const rt = parseFloat(r.querySelector('.rate').value) || 0;
+        const a = q * rt;
+        r.querySelector('.amount').innerText = Math.round(a).toLocaleString('en-IN');
+        sub += a;
+    });
+    document.getElementById('items-total').innerText = Math.round(sub).toLocaleString('en-IN');
+    const tr = parseFloat(document.getElementById('transport-expense').value) || 0;
+    const disc = parseFloat(document.getElementById('discount-amount').value) || 0;
+    const cb = (sub + tr) - disc;
+    document.getElementById('current-bill').innerText = Math.round(cb).toLocaleString('en-IN');
+    const pb = parseFloat(document.getElementById('prev-balance').value) || 0;
+    const gt = cb + pb;
+    document.getElementById('grand-total').innerText = Math.round(gt).toLocaleString('en-IN');
+    const cp = parseFloat(document.getElementById('cash-paid').value) || 0;
+    const totalPaid = cp + (editBillKey ? editBillModalPaymentsSum : 0);
+    document.getElementById('remaining-balance').innerText = Math.round(gt - totalPaid).toLocaleString('en-IN');
 }
 
-function clearForm(){
-  if(!confirm('Clear all form data?')) return;
-  resetFormInputsSilently();
-  clearAutoSave();
+function clearForm() {
+    if (!confirm('Clear all form data?')) return;
+    resetFormInputsSilently();
+    clearAutoSave();
 }
 
 function resetFormInputsSilently() {
-  ['customer-name','customer-phone','customer-address','transport-name','bilti-no','total-poka','transport-expense','discount-amount','prev-balance','cash-paid','db-search', 'slip-customer', 'slip-transport', 'vat-bill-no', 'slip-vat'].forEach(id=>{
-      let el = document.getElementById(id); if(el) el.value = '';
-  });
+    isRestoringDraft = true;
+    ['customer-name','customer-phone','customer-address','transport-name','bilti-no','total-poka','transport-expense','discount-amount','prev-balance','cash-paid','db-search','slip-customer','slip-transport','vat-bill-no','slip-vat'].forEach(id => {
+        let el = document.getElementById(id); if (el) el.value = '';
+    });
 
-  document.getElementById('current-date-ad').value = todayStr;
-  updateBSDate();
-  document.getElementById('cash-paid-date').value = todayStr;
-  document.getElementById('slip-date').value = todayStr;
-  document.getElementById('slip-ref').value = 'PK-' + Math.floor(1000 + Math.random() * 9000);
+    document.getElementById('current-date-ad').value = todayStr;
+    updateBSDate();
+    document.getElementById('cash-paid-date').value = todayStr;
+    document.getElementById('slip-date').value = todayStr;
+    document.getElementById('slip-ref').value = 'PK-' + Math.floor(1000 + Math.random() * 9000);
 
-  document.getElementById('invoice-items').innerHTML=''; addRow(); calc();
-  document.getElementById('notes-container').innerHTML = '';
-  document.getElementById('poka-groups-container').innerHTML = '';
-  addNoteRow();
-  addPokaGroup();
-  
-  clearSignature();
+    document.getElementById('invoice-items').innerHTML = ''; addRow();
+    document.getElementById('notes-container').innerHTML = '';
+    document.getElementById('poka-groups-container').innerHTML = '';
+    addNoteRow();
+    addPokaGroup(null, '', true);
 
-  editBillKey = null; editInvoiceNum = null; editOriginalCustomer = null; pendingBill = null;
-  document.getElementById('tab-invoice').innerHTML = `🧾 <span class="L" data-k="New Invoice">New Invoice</span>`;
-  document.getElementById('invoice-number').innerText = cloudNextInvoice;
+    clearSignature();
+
+    editBillKey = null;
+    editInvoiceNum = null;
+    editOriginalCustomer = null;
+    editBillModalPaymentsSum = 0;
+    pendingBill = null;
+
+    calc();
+    document.getElementById('tab-invoice').innerHTML = `🧾 <span class="L" data-k="New Invoice">New Invoice</span>`;
+    document.getElementById('invoice-number').innerText = cloudNextInvoice;
+    isRestoringDraft = false;
+    clearAutoSave();
 }
 
 // ============================================================
@@ -1707,8 +1888,8 @@ function openSignaturePad() {
 
 function initSignaturePad() {
     sigPadCanvas = document.getElementById('large-sig-canvas');
-    if(!sigPadCanvas) return;
-    
+    if (!sigPadCanvas) return;
+
     sigPadCanvas.width = sigPadCanvas.offsetWidth;
     sigPadCanvas.height = sigPadCanvas.offsetHeight;
     sigPadCtx = sigPadCanvas.getContext('2d');
@@ -1717,23 +1898,23 @@ function initSignaturePad() {
     sigPadCtx.strokeStyle = '#0f172a';
 
     sigPadCanvas.onmousedown = (e) => { isDrawing = true; sigPadCtx.beginPath(); sigPadCtx.moveTo(e.offsetX, e.offsetY); };
-    sigPadCanvas.onmousemove = (e) => { if(isDrawing) { sigPadCtx.lineTo(e.offsetX, e.offsetY); sigPadCtx.stroke(); } };
+    sigPadCanvas.onmousemove = (e) => { if (isDrawing) { sigPadCtx.lineTo(e.offsetX, e.offsetY); sigPadCtx.stroke(); } };
     sigPadCanvas.onmouseup = () => isDrawing = false;
     sigPadCanvas.onmouseout = () => isDrawing = false;
 
     sigPadCanvas.ontouchstart = (e) => { e.preventDefault(); isDrawing = true; const rect = sigPadCanvas.getBoundingClientRect(); sigPadCtx.beginPath(); sigPadCtx.moveTo(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top); };
-    sigPadCanvas.ontouchmove = (e) => { e.preventDefault(); if(isDrawing) { const rect = sigPadCanvas.getBoundingClientRect(); sigPadCtx.lineTo(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top); sigPadCtx.stroke(); } };
+    sigPadCanvas.ontouchmove = (e) => { e.preventDefault(); if (isDrawing) { const rect = sigPadCanvas.getBoundingClientRect(); sigPadCtx.lineTo(e.touches[0].clientX - rect.left, e.touches[0].clientY - rect.top); sigPadCtx.stroke(); } };
     sigPadCanvas.ontouchend = () => isDrawing = false;
 }
 
 function clearLargeSignature() {
-    if(sigPadCtx && sigPadCanvas) {
-        sigPadCtx.clearRect(0,0, sigPadCanvas.width, sigPadCanvas.height);
+    if (sigPadCtx && sigPadCanvas) {
+        sigPadCtx.clearRect(0, 0, sigPadCanvas.width, sigPadCanvas.height);
     }
 }
 
 function saveLargeSignature() {
-    if(!sigPadCanvas) return;
+    if (!sigPadCanvas) return;
     const dataUrl = sigPadCanvas.toDataURL('image/png');
     const img = document.getElementById('bill-sig-img');
     if (img) {
@@ -1747,68 +1928,70 @@ function saveLargeSignature() {
 // EXTRACT & PREVIEW
 // ============================================================
 function extractPendingBillData() {
-  const rawName=document.getElementById('customer-name').value.trim()||'Walk-in Customer';
-  const safeName = rawName.replace(/[.#$\[\]]/g, ' ').trim();
-  const currentBaki=document.getElementById('remaining-balance').innerText.replace(/,/g,'');
-  const billDate = document.getElementById('current-date-ad').value;
-  const rawBS = document.getElementById('bs-date-inp').value;
-  const billDateBS = rawBS ? rawBS.replace('📅 ', '') + ' BS' : '';
+    const rawName = document.getElementById('customer-name').value.trim() || 'Walk-in Customer';
+    const safeName = sanitizeCustomerKey(rawName) || 'Walk-in Customer';
+    const currentBaki = document.getElementById('remaining-balance').innerText.replace(/,/g, '');
+    const billDate = document.getElementById('current-date-ad').value;
+    const rawBS = document.getElementById('bs-date-inp').value;
+    const billDateBS = rawBS ? rawBS.replace('📅 ', '') + ' BS' : '';
 
-  const items=[];
-  document.querySelectorAll('#invoice-items tr').forEach(row=>{
-    const desc=row.querySelector('.item-desc').value.trim(),
-          qty=row.querySelector('.qty').value,
-          rate=row.querySelector('.rate').value,
-          code=row.querySelector('.item-code').value.trim(),
-          amount=row.querySelector('.amount').innerText.replace(/,/g,'');
-    if(desc||qty>0) items.push({desc:desc||'Item',qty:qty||0,rate:rate||0,code:code||'',amount});
-  });
+    const items = [];
+    document.querySelectorAll('#invoice-items tr').forEach(row => {
+        const desc = row.querySelector('.item-desc').value.trim(),
+            qty = row.querySelector('.qty').value,
+            rate = row.querySelector('.rate').value,
+            code = row.querySelector('.item-code').value.trim(),
+            amount = row.querySelector('.amount').innerText.replace(/,/g, '');
+        if (desc || qty > 0) items.push({ desc: desc || 'Item', qty: qty || 0, rate: rate || 0, code: code || '', amount });
+    });
 
-  const notesArr = [];
-  document.querySelectorAll('.note-row').forEach(row => {
-      const d = row.querySelector('.note-date').value;
-      const t = row.querySelector('.note-text').value.trim();
-      if(d || t) notesArr.push({ date: d, text: t });
-  });
+    const notesArr = [];
+    document.querySelectorAll('.note-row').forEach(row => {
+        const d = row.querySelector('.note-date').value;
+        const t = row.querySelector('.note-text').value.trim();
+        if (d || t) notesArr.push({ date: d, text: t });
+    });
 
-  const structuredPokas = [];
-  document.querySelectorAll('.poka-card-wrapper').forEach((group, index) => {
-      const pNum = index + 1;
-      const pVat = group.querySelector('.poka-vat-inp')?.value.trim() || '';
-      const pItems = [];
-      group.querySelectorAll('.poka-item-row').forEach(row => {
-          const desc = row.querySelector('.poka-desc-inp').value.trim();
-          const formula = row.querySelector('.poka-formula-inp').value.trim();
-          const mult = row.querySelector('.poka-mult-inp').value.trim();
-          const sum = row.querySelector('.poka-row-sum-output').innerText;
-          if(desc || formula) {
-              let displayFormula = formula;
-              if (mult && mult !== '1') displayFormula = `(${formula}) × ${mult}`;
-              pItems.push({ desc: desc || 'Garment Item', formula: displayFormula, total: sum });
-          }
-      });
-      if(pItems.length > 0) structuredPokas.push({ pokaNum: pNum, vat: pVat, items: pItems });
-  });
+    const structuredPokas = [];
+    document.querySelectorAll('.poka-card-wrapper').forEach((group, index) => {
+        const pNum = index + 1;
+        const pVat = group.querySelector('.poka-vat-inp')?.value.trim() || '';
+        const pItems = [];
+        group.querySelectorAll('.poka-item-row').forEach(row => {
+            const desc = row.querySelector('.poka-desc-inp').value.trim();
+            const formula = row.querySelector('.poka-formula-inp').value.trim();
+            const mult = row.querySelector('.poka-mult-inp').value.trim();
+            const sum = row.querySelector('.poka-row-sum-output').innerText;
+            if (desc || formula) {
+                let displayFormula = formula;
+                if (mult && mult !== '1') displayFormula = `(${formula}) × ${mult}`;
+                pItems.push({ desc: desc || 'Garment Item', formula: displayFormula, total: sum });
+            }
+        });
+        if (pItems.length > 0) structuredPokas.push({ pokaNum: pNum, vat: pVat, items: pItems });
+    });
 
-  return {
-      invoiceNum: editInvoiceNum || cloudNextInvoice,
-      vatBillNo: document.getElementById('vat-bill-no') ? document.getElementById('vat-bill-no').value.trim() : '',
-      transportName: document.getElementById('transport-name') ? document.getElementById('transport-name').value.trim() : '',
-      biltiNo: document.getElementById('bilti-no') ? document.getElementById('bilti-no').value.trim() : '',
-      date:billDate, dateBS:billDateBS, customer:safeName,
-      phone:document.getElementById('customer-phone').value||'',
-      address:document.getElementById('customer-address').value||'',
-      billNotes: notesArr, pokaDetails: structuredPokas,
-      totalPoka: document.getElementById('total-poka').value || '0',
-      transport:document.getElementById('transport-expense').value||'0',
-      discount: document.getElementById('discount-amount').value || '0',
-      prevBalance:document.getElementById('prev-balance').value||'0',
-      billAmount:document.getElementById('current-bill').innerText.replace(/,/g,''),
-      grandTotal:document.getElementById('grand-total').innerText.replace(/,/g,''),
-      paid:document.getElementById('cash-paid').value||'0',
-      cashPaidDate: document.getElementById('cash-paid-date').value || todayStr,
-      remaining:currentBaki, items
-  };
+    const totalPaid = Math.round((parseFloat(document.getElementById('cash-paid').value) || 0) + (editBillKey ? editBillModalPaymentsSum : 0));
+
+    return {
+        invoiceNum: editInvoiceNum || cloudNextInvoice,
+        vatBillNo: document.getElementById('vat-bill-no') ? document.getElementById('vat-bill-no').value.trim() : '',
+        transportName: document.getElementById('transport-name') ? document.getElementById('transport-name').value.trim() : '',
+        biltiNo: document.getElementById('bilti-no') ? document.getElementById('bilti-no').value.trim() : '',
+        date: billDate, dateBS: billDateBS, customer: safeName,
+        phone: document.getElementById('customer-phone').value || '',
+        address: document.getElementById('customer-address').value || '',
+        billNotes: notesArr, pokaDetails: structuredPokas,
+        totalPoka: document.getElementById('total-poka').value || '0',
+        transport: document.getElementById('transport-expense').value || '0',
+        discount: document.getElementById('discount-amount').value || '0',
+        prevBalance: document.getElementById('prev-balance').value || '0',
+        billAmount: document.getElementById('current-bill').innerText.replace(/,/g, ''),
+        grandTotal: document.getElementById('grand-total').innerText.replace(/,/g, ''),
+        paid: String(totalPaid),
+        cashPaidDate: document.getElementById('cash-paid-date').value || todayStr,
+        remaining: currentBaki, items
+    };
 }
 
 function previewPackingSlip() {
@@ -1850,35 +2033,35 @@ function previewPackingSlip() {
                 </tr>
             </table>`;
 
-        bill.pokaDetails.forEach(p => {
-            htmlString += `<div style="margin-bottom: 16px; border: 1.5px solid #cbd5e1; border-radius: 6px; overflow: hidden;">
-                <div style="background: #f1f5f9; padding: 8px 12px; font-size: 12.5px; font-weight: 800; display:flex; justify-content:space-between; align-items:center;">
-                    <span>📦 Poka #${p.pokaNum}</span>
-                    ${p.vat ? `<span style="color:#7c3aed; font-size:12px; font-weight:700;">VAT Bill No. ${escapeHtmlAttr(p.vat)}</span>` : ''}
-                </div>
-                <table style="width: 100%; border-collapse: collapse; font-size: 12.5px;">
-                    <thead><tr style="background: #f8fafc; text-align: left; border-bottom: 1px solid #e2e8f0;">
-                            <th style="padding: 8px 12px;">Garment Description</th><th style="padding: 8px 12px;">Breakdown</th><th style="padding: 8px 12px; text-align: right;">Total Pcs</th>
-                    </tr></thead>
-                    <tbody>${p.items.map(it => `
-                            <tr style="border-bottom: 1px solid #e2e8f0;">
-                                <td style="padding: 8px 12px; font-weight: bold;">${escapeHtmlAttr(it.desc)}</td>
-                                <td style="padding: 8px 12px; font-family: 'Plus Jakarta Sans', sans-serif;">${escapeHtmlAttr(it.formula || '—')}</td>
-                                <td style="padding: 8px 12px; text-align: right; font-weight: bold;">${escapeHtmlAttr(it.total)}</td>
-                            </tr>
-                        `).join('')}
-                    </tbody>
-                </table></div>`;
-        });
-        htmlString += `</div></div>`;
+    bill.pokaDetails.forEach(p => {
+        htmlString += `<div style="margin-bottom: 16px; border: 1.5px solid #cbd5e1; border-radius: 6px; overflow: hidden;">
+            <div style="background: #f1f5f9; padding: 8px 12px; font-size: 12.5px; font-weight: 800; display:flex; justify-content:space-between; align-items:center;">
+                <span>📦 Poka #${p.pokaNum}</span>
+                ${p.vat ? `<span style="color:#7c3aed; font-size:12px; font-weight:700;">VAT Bill No. ${escapeHtmlAttr(p.vat)}</span>` : ''}
+            </div>
+            <table style="width: 100%; border-collapse: collapse; font-size: 12.5px;">
+                <thead><tr style="background: #f8fafc; text-align: left; border-bottom: 1px solid #e2e8f0;">
+                        <th style="padding: 8px 12px;">Garment Description</th><th style="padding: 8px 12px;">Breakdown</th><th style="padding: 8px 12px; text-align: right;">Total Pcs</th>
+                </tr></thead>
+                <tbody>${p.items.map(it => `
+                        <tr style="border-bottom: 1px solid #e2e8f0;">
+                            <td style="padding: 8px 12px; font-weight: bold;">${escapeHtmlAttr(it.desc)}</td>
+                            <td style="padding: 8px 12px; font-family: 'Plus Jakarta Sans', sans-serif;">${escapeHtmlAttr(it.formula || '—')}</td>
+                            <td style="padding: 8px 12px; text-align: right; font-weight: bold;">${escapeHtmlAttr(it.total)}</td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table></div>`;
+    });
+    htmlString += `</div></div>`;
 
     document.getElementById('slip-body').innerHTML = htmlString;
     document.getElementById('slip-modal').classList.add('open');
 }
 
-function previewBill(){
-  pendingBill = extractPendingBillData();
-  generatePreviewHTML(pendingBill);
+function previewBill() {
+    pendingBill = extractPendingBillData();
+    generatePreviewHTML(pendingBill);
 }
 
 function generatePreviewHTML(bill) {
@@ -1897,7 +2080,6 @@ function generatePreviewHTML(bill) {
 
     let htmlString = `<div style="padding: 10px; width: 100%; overflow-x: auto; background: #e2e8f0; -webkit-overflow-scrolling: touch;">
         <div id="actual-bill-to-render" style="width: 560px; min-width: 560px; min-height: 820px; display: flex; flex-direction: column; justify-content: space-between; background: #ffffff; color: #000000; font-family: 'Plus Jakarta Sans', Arial, sans-serif; padding: 35px 30px; margin: 0 auto; box-sizing: border-box; border-radius: 4px; box-shadow: 0 4px 15px rgba(0,0,0,0.08);">
-            
             <div>
                 <table style="width: 100%; border-bottom: 1px solid #f1f5f9; padding-bottom: 12px; margin-bottom: 18px;">
                     <tr>
@@ -1953,7 +2135,7 @@ function generatePreviewHTML(bill) {
                             <table style="width: 100%; border-collapse: collapse; font-size: 12.5px;">
                                 <tr>
                                     <td style="padding: 4px 0; color: #4a5280;">Items Subtotal:</td>
-                                    <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #1a1f36;">NRS ${parseInt(document.getElementById('items-total').innerText.replace(/,/g,'') || 0, 10).toLocaleString('en-IN')}</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #1a1f36;">NRS ${parseInt(document.getElementById('items-total').innerText.replace(/,/g, '') || 0, 10).toLocaleString('en-IN')}</td>
                                 </tr>
                                 ${parseFloat(bill.transport) > 0 ? `
                                 <tr>
@@ -2018,75 +2200,167 @@ function generatePreviewHTML(bill) {
 }
 
 // ============================================================
-// DIRECT-RENDER GPU-SAFE CAPTURE ENGINE
+// DIRECT-RENDER GPU-SAFE CAPTURE ENGINE (BLOB + MULTI-DL SAFE)
 // ============================================================
-function captureElementToCanvas(targetElement, callback) {
-    if (!targetElement) { alert("Error: Element to capture was not found."); if (callback) callback(null); return; }
+let isExporting = false;
+let activeDownloadBlobUrl = null;
+let downloadToastTimer = null;
 
+function showDownloadReadyBar(blobUrl, filename, blob) {
+    if (activeDownloadBlobUrl && activeDownloadBlobUrl !== blobUrl) {
+        try { URL.revokeObjectURL(activeDownloadBlobUrl); } catch (e) {}
+    }
+    activeDownloadBlobUrl = blobUrl;
+
+    let bar = document.getElementById('dl-fallback-toast');
+    if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'dl-fallback-toast';
+        bar.style.cssText = 'position:fixed;left:12px;right:12px;bottom:14px;z-index:10001;background:#1a1f36;color:#fff;padding:12px 14px;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:0.82rem;';
+        document.body.appendChild(bar);
+    }
+
+    bar.innerHTML = `
+        <span style="font-weight:600;flex:1;min-width:140px;">✅ Saved: ${escapeHtmlAttr(filename)}</span>
+        <div style="display:flex;gap:6px;align-items:center;">
+            <a id="dl-manual-link" href="${blobUrl}" download="${escapeHtmlAttr(filename)}" style="background:#4f46e5;color:#fff;text-decoration:none;padding:7px 12px;border-radius:8px;font-weight:700;">⬇️ Tap to Download</a>
+            <button id="dl-manual-share" style="background:#10b981;color:#fff;border:none;padding:7px 10px;border-radius:8px;font-weight:700;cursor:pointer;">📤 Share</button>
+            <button onclick="dismissDownloadReadyBar()" style="background:rgba(255,255,255,0.15);color:#fff;border:none;padding:7px 10px;border-radius:8px;cursor:pointer;">✕</button>
+        </div>
+    `;
+    bar.style.display = 'flex';
+
+    const shareBtn = document.getElementById('dl-manual-share');
+    if (shareBtn) {
+        shareBtn.onclick = async () => {
+            try {
+                const file = new File([blob], filename, { type: blob.type || 'image/png' });
+                if (navigator.canShare && navigator.canShare({ files: [file] })) {
+                    await navigator.share({ files: [file], title: filename });
+                } else {
+                    document.getElementById('dl-manual-link')?.click();
+                }
+            } catch (e) {}
+        };
+    }
+
+    if (downloadToastTimer) clearTimeout(downloadToastTimer);
+    downloadToastTimer = setTimeout(dismissDownloadReadyBar, 25000);
+}
+
+function dismissDownloadReadyBar() {
+    const bar = document.getElementById('dl-fallback-toast');
+    if (bar) bar.style.display = 'none';
+}
+
+function triggerBlobDownload(blob, filename) {
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => {
+        if (link.parentNode) link.parentNode.removeChild(link);
+    }, 1000);
+    showDownloadReadyBar(blobUrl, filename, blob);
+}
+
+function releaseCanvasMemory(canvas) {
+    if (!canvas) return;
+    try {
+        canvas.width = 0;
+        canvas.height = 0;
+    } catch (e) {}
+}
+
+function captureElementToCanvas(targetElement, callback) {
+    if (!targetElement) {
+        alert("Error: Element to capture was not found.");
+        if (callback) callback(null);
+        return;
+    }
+
+    const width = targetElement.offsetWidth || 560;
     const renderHolder = document.createElement('div');
-    renderHolder.style.position = 'fixed';
-    renderHolder.style.left = '0';
-    renderHolder.style.top = '0';
-    renderHolder.style.zIndex = '100'; // Behind modal overlay
-    renderHolder.style.background = '#ffffff';
-    renderHolder.style.width = (targetElement.offsetWidth || 560) + 'px';
-    renderHolder.style.boxSizing = 'border-box';
-    renderHolder.style.padding = '0';
-    renderHolder.style.margin = '0';
+    renderHolder.style.cssText = `position:fixed;left:0;top:0;z-index:100;background:#ffffff;width:${width}px;box-sizing:border-box;padding:0;margin:0;pointer-events:none;`;
 
     const clonedEl = targetElement.cloneNode(true);
+    clonedEl.removeAttribute('id');
+    clonedEl.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
     renderHolder.appendChild(clonedEl);
     document.body.appendChild(renderHolder);
 
-    const maxSafeHeight = 8000;
-    const targetHeight = targetElement.offsetHeight || 1000;
-    let safeScale = 2.2;
+    const maxSafeHeight = 7500;
+    const targetHeight = renderHolder.offsetHeight || targetElement.offsetHeight || 1000;
+    let safeScale = 2;
     if ((targetHeight * safeScale) > maxSafeHeight) {
-        safeScale = maxSafeHeight / targetHeight;
-        if (safeScale < 1) safeScale = 1; 
+        safeScale = Math.max(1, maxSafeHeight / targetHeight);
     }
 
-    const options = { scale: safeScale, useCORS: true, allowTaint: true, backgroundColor: '#ffffff', logging: false, scrollY: -window.scrollY };
+    const options = {
+        scale: safeScale,
+        useCORS: true,
+        allowTaint: true,
+        backgroundColor: '#ffffff',
+        logging: false,
+        scrollX: 0,
+        scrollY: 0,
+        x: 0,
+        y: 0,
+        width: width,
+        height: targetHeight,
+        windowWidth: width,
+        windowHeight: targetHeight
+    };
 
-    // Scroll Fix: Temporarily reset internal scroll of the preview modal so html2canvas doesn't clip
-    const parentScrollContainer = targetElement.closest('.modal-body') || document.body;
-    const originalScroll = parentScrollContainer.scrollTop;
-    parentScrollContainer.scrollTop = 0;
-
-    html2canvas(renderHolder, options).then(function (canvas) {
-        parentScrollContainer.scrollTop = originalScroll; // Restore scroll after capture
-        if (document.body.contains(renderHolder)) document.body.removeChild(renderHolder);
-        callback(canvas);
-    }).catch(function (error) {
-        console.error("Capture error:", error);
-        if (document.body.contains(renderHolder)) document.body.removeChild(renderHolder);
-        alert("Error rendering document: " + error.message);
-        callback(null);
+    requestAnimationFrame(() => {
+        html2canvas(renderHolder, options).then(canvas => {
+            if (renderHolder.parentNode) renderHolder.parentNode.removeChild(renderHolder);
+            callback(canvas);
+        }).catch(error => {
+            console.error("Capture error:", error);
+            if (renderHolder.parentNode) renderHolder.parentNode.removeChild(renderHolder);
+            alert("Error rendering document: " + error.message);
+            callback(null);
+        });
     });
 }
 
 function downloadElementAsImage(targetElement, filename, callback) {
     captureElementToCanvas(targetElement, (canvas) => {
-        if (!canvas || canvas.width === 0 || canvas.height === 0) { if (callback) callback(); return; }
-        const dataUrl = canvas.toDataURL('image/png');
-        const link = document.createElement('a'); link.download = filename; link.href = dataUrl;
-        document.body.appendChild(link); link.click(); document.body.removeChild(link);
-        if (callback) callback();
+        if (!canvas || canvas.width === 0 || canvas.height === 0) {
+            if (callback) callback();
+            return;
+        }
+        canvas.toBlob((blob) => {
+            releaseCanvasMemory(canvas);
+            if (blob) triggerBlobDownload(blob, filename);
+            if (callback) callback();
+        }, 'image/png');
     });
 }
 
 function shareElementAsImageNative(targetElement, filename, shareText, callback) {
     captureElementToCanvas(targetElement, (canvas) => {
-        if (!canvas || canvas.width === 0 || canvas.height === 0) { if (callback) callback(); return; }
+        if (!canvas || canvas.width === 0 || canvas.height === 0) {
+            if (callback) callback();
+            return;
+        }
         canvas.toBlob(async (blob) => {
+            releaseCanvasMemory(canvas);
             if (!blob) { if (callback) callback(); return; }
             const file = new File([blob], filename, { type: 'image/png' });
             if (navigator.canShare && navigator.canShare({ files: [file] })) {
-                try { await navigator.share({ files: [file], title: filename, text: shareText || '' }); } catch (e) {}
+                try {
+                    await navigator.share({ files: [file], title: filename, text: shareText || '' });
+                } catch (e) {
+                    if (e && e.name !== 'AbortError') triggerBlobDownload(blob, filename);
+                }
             } else {
-                const dataUrl = canvas.toDataURL('image/png');
-                const link = document.createElement('a'); link.download = filename; link.href = dataUrl;
-                document.body.appendChild(link); link.click(); document.body.removeChild(link);
+                triggerBlobDownload(blob, filename);
             }
             if (callback) callback();
         }, 'image/png');
@@ -2095,21 +2369,37 @@ function shareElementAsImageNative(targetElement, filename, shareText, callback)
 
 function downloadElementAsPDF(targetElement, filename, callback) {
     captureElementToCanvas(targetElement, (canvas) => {
-        if (!canvas || canvas.width === 0 || canvas.height === 0) { if (callback) callback(); return; }
+        if (!canvas || canvas.width === 0 || canvas.height === 0) {
+            if (callback) callback();
+            return;
+        }
         try {
             const { jsPDF } = window.jspdf;
-            const imgData = canvas.toDataURL('image/jpeg', 0.95);
+            const imgData = canvas.toDataURL('image/jpeg', 0.94);
             const pdf = new jsPDF('p', 'mm', 'a4');
             const pageWidth = pdf.internal.pageSize.getWidth();
             const pageHeight = pdf.internal.pageSize.getHeight();
             const imgWidth = pageWidth;
             const imgHeight = (canvas.height * imgWidth) / canvas.width;
 
-            let heightLeft = imgHeight; let position = 0;
-            pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight); heightLeft -= pageHeight;
-            while (heightLeft > 5) { position = heightLeft - imgHeight; pdf.addPage(); pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight); heightLeft -= pageHeight; }
-            pdf.save(filename.replace(/\.png$/i, '') + '.pdf');
-        } catch (err) { alert("PDF export error: " + err.message); }
+            let heightLeft = imgHeight;
+            let position = 0;
+            pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight);
+            heightLeft -= pageHeight;
+            while (heightLeft > 5) {
+                position = heightLeft - imgHeight;
+                pdf.addPage();
+                pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight);
+                heightLeft -= pageHeight;
+            }
+            const pdfBlob = pdf.output('blob');
+            const pdfName = filename.replace(/\.(png|pdf)$/i, '') + '.pdf';
+            releaseCanvasMemory(canvas);
+            triggerBlobDownload(pdfBlob, pdfName);
+        } catch (err) {
+            releaseCanvasMemory(canvas);
+            alert("PDF export error: " + err.message);
+        }
         if (callback) callback();
     });
 }
@@ -2143,28 +2433,37 @@ function commitPendingBillToDatabase() {
     saveNewItems(pendingBill.items);
 
     if (editBillKey) {
+        const existing = allBillsMap.get(editBillKey) || allBills.find(b => b.key === editBillKey) || {};
+        const updatedBill = { ...existing, ...pendingBill, key: editBillKey };
+        if (existing.payments) updatedBill.payments = existing.payments;
+
+        allBillsMap.set(editBillKey, updatedBill);
         const idx = allBills.findIndex(b => b.key === editBillKey);
-        if (idx >= 0) {
-            const existingPayments = allBills[idx].payments || null;
-            allBills[idx] = { ...allBills[idx], ...pendingBill, key: editBillKey };
-            if (existingPayments) allBills[idx].payments = existingPayments;
-        }
+        if (idx >= 0) allBills[idx] = updatedBill;
+        else allBills.push(updatedBill);
+
         queueDatabaseWrite('nwh/bills/' + editBillKey, 'update', pendingBill);
 
-        if (editOriginalCustomer && editOriginalCustomer !== pendingBill.customer) recalculateCustomerLedger(editOriginalCustomer);
+        if (editOriginalCustomer && editOriginalCustomer !== pendingBill.customer) {
+            recalculateCustomerLedger(editOriginalCustomer);
+        }
         recalculateCustomerLedger(pendingBill.customer);
+        scheduleRender();
     } else {
         const realBillKey = generateOfflinePushKey('nwh/bills');
-        
-        // PUSH instead of UNSHIFT, then strictly sort to maintain chronological ledger math
-        allBills.push({ key: realBillKey, ...pendingBill });
+        const newBillObj = { key: realBillKey, ...pendingBill };
+
+        allBillsMap.set(realBillKey, newBillObj);
+        allBills.push(newBillObj);
         allBills.sort((a, b) => {
             const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
             if (dateCmp !== 0) return dateCmp;
             return (parseInt(a.invoiceNum, 10) || 0) - (parseInt(b.invoiceNum, 10) || 0);
         });
 
-        if (!cloudCustomers[pendingBill.customer]) cloudCustomers[pendingBill.customer] = { openingBalance: pendingBill.prevBalance || "0" };
+        if (!cloudCustomers[pendingBill.customer]) {
+            cloudCustomers[pendingBill.customer] = { openingBalance: pendingBill.prevBalance || "0" };
+        }
         cloudCustomers[pendingBill.customer].phone = pendingBill.phone;
         cloudCustomers[pendingBill.customer].address = pendingBill.address;
         cloudCustomers[pendingBill.customer].balance = pendingBill.remaining;
@@ -2175,18 +2474,26 @@ function commitPendingBillToDatabase() {
         cloudNextInvoice = (parseInt(cloudNextInvoice, 10) || 1001) + 1;
         safeSetLocal('nwh_next_inv', String(cloudNextInvoice));
         queueDatabaseWrite('nwh/nextInvoiceNumber', 'set', cloudNextInvoice);
+
+        recalculateCustomerLedger(pendingBill.customer);
+        scheduleRender();
     }
 }
 
 function brutalResetAfterDownload() {
-    pendingBill = null; editBillKey = null; editInvoiceNum = null; editOriginalCustomer = null;
-    const pBody = document.getElementById('preview-body'); if(pBody) pBody.innerHTML = '';
+    pendingBill = null;
+    editBillKey = null;
+    editInvoiceNum = null;
+    editOriginalCustomer = null;
+    editBillModalPaymentsSum = 0;
+    const pBody = document.getElementById('preview-body'); if (pBody) pBody.innerHTML = '';
     resetFormInputsSilently();
     clearAutoSave();
 }
 
 function confirmAndDownload() {
-    if(!pendingBill) return;
+    if (!pendingBill || isExporting) return;
+    isExporting = true;
     const billSnap = { ...pendingBill };
     commitPendingBillToDatabase();
     const targetElement = document.getElementById('actual-bill-to-render');
@@ -2201,13 +2508,15 @@ function confirmAndDownload() {
     downloadElementAsImage(targetElement, `Invoice-${billSnap.invoiceNum}-${safeCust}.png`, () => {
         if (signBtnNode) signBtnNode.style.display = prevSignBtnDisplay;
         if (confirmBtn) confirmBtn.innerText = '💾 Confirm & PNG';
+        isExporting = false;
         closeModal('preview-modal');
         brutalResetAfterDownload();
     });
 }
 
 function confirmAndShareNative() {
-    if(!pendingBill) return;
+    if (!pendingBill || isExporting) return;
+    isExporting = true;
     const billSnap = { ...pendingBill };
     commitPendingBillToDatabase();
     const targetElement = document.getElementById('actual-bill-to-render');
@@ -2216,10 +2525,11 @@ function confirmAndShareNative() {
     if (signBtnNode) signBtnNode.style.display = 'none';
 
     const safeCust = (billSnap.customer || 'Invoice').replace(/[^a-zA-Z0-9]/g, '_');
-    const caption = `🏪 Rabi Kapada Pasal\n📄 Invoice #${billSnap.invoiceNum}\n👤 ${billSnap.customer}\n🧾 Bill: NRS ${parseInt(billSnap.billAmount||0,10).toLocaleString('en-IN')}\n🔴 Baki: NRS ${parseInt(billSnap.remaining||0,10).toLocaleString('en-IN')}`;
+    const caption = `🏪 Rabi Kapada Pasal\n📄 Invoice #${billSnap.invoiceNum}\n👤 ${billSnap.customer}\n🧾 Bill: NRS ${parseInt(billSnap.billAmount || 0, 10).toLocaleString('en-IN')}\n🔴 Baki: NRS ${parseInt(billSnap.remaining || 0, 10).toLocaleString('en-IN')}`;
 
     shareElementAsImageNative(targetElement, `Invoice-${billSnap.invoiceNum}-${safeCust}.png`, caption, () => {
         if (signBtnNode) signBtnNode.style.display = prevSignBtnDisplay;
+        isExporting = false;
         closeModal('preview-modal');
         brutalResetAfterDownload();
     });
@@ -2227,28 +2537,29 @@ function confirmAndShareNative() {
 
 function shareWA() {
     const bill = extractPendingBillData();
-    if(!bill || !bill.customer) { alert("Enter customer details first."); return; }
+    if (!bill || !bill.customer) { alert("Enter customer details first."); return; }
     let msg = `🏪 *Rabi Kapada Pasal*\n\n📄 *Invoice Draft / Details*\n👤 Customer: ${bill.customer}\n`;
-    if(bill.items && bill.items.length > 0) {
+    if (bill.items && bill.items.length > 0) {
         msg += `\n📦 *Items:*\n`;
         bill.items.forEach(it => {
             msg += `- ${it.desc} (${it.qty} pcs)\n`;
         });
     }
-    msg += `\n💵 *Total Bill:* NRS ${parseInt(bill.billAmount||0).toLocaleString('en-IN')}`;
-    if(bill.remaining > 0) msg += `\n🔴 *Baki (Remaining):* NRS ${parseInt(bill.remaining||0).toLocaleString('en-IN')}`;
-    
+    msg += `\n💵 *Total Bill:* NRS ${parseInt(bill.billAmount || 0, 10).toLocaleString('en-IN')}`;
+    if (parseFloat(bill.remaining) > 0) msg += `\n🔴 *Baki (Remaining):* NRS ${parseInt(bill.remaining || 0, 10).toLocaleString('en-IN')}`;
+
     const cu = cloudCustomers[bill.customer];
-    let phone = (cu && cu.phone) ? cu.phone.replace(/\D/g,'') : '';
-    if(phone) {
-        window.open('https://wa.me/'+phone+'?text='+encodeURIComponent(msg),'_blank');
+    let phone = (cu && cu.phone) ? cu.phone.replace(/\D/g, '') : '';
+    if (phone) {
+        window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(msg), '_blank');
     } else {
-        window.open('https://api.whatsapp.com/send?text='+encodeURIComponent(msg),'_blank');
+        window.open('https://api.whatsapp.com/send?text=' + encodeURIComponent(msg), '_blank');
     }
 }
 
 function confirmAndDownloadPDF() {
-    if(!pendingBill) return;
+    if (!pendingBill || isExporting) return;
+    isExporting = true;
     const billSnap = { ...pendingBill };
     commitPendingBillToDatabase();
     const targetElement = document.getElementById('actual-bill-to-render');
@@ -2260,36 +2571,37 @@ function confirmAndDownloadPDF() {
 
     downloadElementAsPDF(targetElement, `Invoice-${billSnap.invoiceNum}-${safeCust}.pdf`, () => {
         if (signBtnNode) signBtnNode.style.display = prevSignBtnDisplay;
+        isExporting = false;
         closeModal('preview-modal');
         brutalResetAfterDownload();
     });
 }
 
 function deleteBill(key) {
-  const b = allBills.find(x => x.key === key);
-  if (!b) return;
+    const b = allBills.find(x => x.key === key);
+    if (!b) return;
 
-  if (confirm(`⚠️ Are you sure you want to delete Invoice #${b.invoiceNum} for ${b.customer}?`)) {
-    const custName = b.customer;
-    allBillsMap.delete(key);
-    allBills = allBills.filter(x => x.key !== key);
-    queueDatabaseWrite('nwh/bills/' + key, 'remove', null);
-    recalculateCustomerLedger(custName);
-    closeModal('bill-modal');
-    scheduleRender();
-  }
+    if (confirm(`⚠️ Are you sure you want to delete Invoice #${b.invoiceNum} for ${b.customer}?`)) {
+        const custName = b.customer;
+        allBillsMap.delete(key);
+        allBills = allBills.filter(x => x.key !== key);
+        queueDatabaseWrite('nwh/bills/' + key, 'remove', null);
+        recalculateCustomerLedger(custName);
+        closeModal('bill-modal');
+        scheduleRender();
+    }
 }
 
 function deleteCustomer(name) {
-    if(!name) return;
-    if(confirm(`⚠️ Are you sure you want to delete customer "${name}" and all their bills?`)) {
-        const safePathName = name.replace(/[.#$\[\]]/g, ' ').trim();
+    if (!name) return;
+    if (confirm(`⚠️ Are you sure you want to delete customer "${name}" and all their bills?`)) {
+        const safePathName = sanitizeCustomerKey(name);
 
         queueDatabaseWrite('nwh/customers/' + safePathName, 'remove', null);
 
         if (Array.isArray(allBills)) {
             allBills.forEach(b => {
-                if(b && b.customer === name && b.key) {
+                if (b && b.customer === name && b.key) {
                     allBillsMap.delete(b.key);
                     queueDatabaseWrite('nwh/bills/' + b.key, 'remove', null);
                 }
@@ -2332,7 +2644,7 @@ function loadBillForEdit(key) {
     }
 
     const notesContainer = document.getElementById('notes-container');
-    if(notesContainer) {
+    if (notesContainer) {
         notesContainer.innerHTML = '';
         if (bill.billNotes && bill.billNotes.length > 0) {
             bill.billNotes.forEach(n => addNoteRow(n.date, n.text));
@@ -2340,10 +2652,12 @@ function loadBillForEdit(key) {
     }
 
     const pokaContainer = document.getElementById('poka-groups-container');
-    if(pokaContainer) {
+    if (pokaContainer) {
         pokaContainer.innerHTML = '';
         if (bill.pokaDetails && bill.pokaDetails.length > 0) {
-            bill.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || ''));
+            bill.pokaDetails.forEach(group => addPokaGroup(group.items, group.vat || '', true));
+        } else {
+            addPokaGroup(null, '', true);
         }
     }
 
@@ -2352,11 +2666,11 @@ function loadBillForEdit(key) {
     document.getElementById('discount-amount').value = bill.discount || '';
     document.getElementById('prev-balance').value = bill.prevBalance || '';
 
-    let editModalPaymentsSum = 0;
+    editBillModalPaymentsSum = 0;
     if (bill.payments && typeof bill.payments === 'object') {
-        Object.values(bill.payments).forEach(p => { if (p) editModalPaymentsSum += (parseFloat(p.amount) || 0); });
+        Object.values(bill.payments).forEach(p => { if (p) editBillModalPaymentsSum += (parseFloat(p.amount) || 0); });
     }
-    const initialCashPaid = Math.max(0, (parseFloat(bill.paid) || 0) - editModalPaymentsSum);
+    const initialCashPaid = Math.max(0, (parseFloat(bill.paid) || 0) - editBillModalPaymentsSum);
     document.getElementById('cash-paid').value = initialCashPaid || '';
 
     document.getElementById('invoice-number').innerText = bill.invoiceNum;
@@ -2389,94 +2703,94 @@ function reverseBillPayment(billKey, payId) {
     scheduleRender();
 }
 
-function showBillDetail(key){
-  const b=allBills.find(x=>x.key===key);if(!b) return;
-  document.getElementById('modal-title').innerText=`Invoice #${b.invoiceNum} — ${b.customer}`;
+function showBillDetail(key) {
+    const b = allBills.find(x => x.key === key); if (!b) return;
+    document.getElementById('modal-title').innerText = `Invoice #${b.invoiceNum} — ${b.customer}`;
 
-  let iHtml='';
-  if(b.items&&b.items.length){
-    iHtml=`<div style="margin:12px 0;border:1px solid var(--border);border-radius:10px;overflow:hidden;"><table style="width:100%;border-collapse:collapse;font-size:.79rem;"><thead><tr style="background:var(--surface2);"><th style="padding:7px 10px;text-align:left;">Item</th><th style="padding:7px 10px;text-align:right;">Qty</th><th style="padding:7px 10px;text-align:right;">Rate</th><th style="padding:7px 10px;text-align:right;">Total</th></tr></thead><tbody>`;
-    b.items.forEach(it=>{iHtml+=`<tr style="border-top:1px solid var(--border)"><td style="padding:6px 10px">${escapeHtmlAttr(it.desc)}</td><td style="padding:6px 10px;text-align:right">${escapeHtmlAttr(it.qty)}</td><td style="padding:6px 10px;text-align:right">${escapeHtmlAttr(it.rate||'')}</td><td style="padding:6px 10px;text-align:right;font-weight:500">${parseInt(it.amount||0, 10).toLocaleString('en-IN')}</td></tr>`;});
-    iHtml+='</tbody></table></div>';
-  }
+    let iHtml = '';
+    if (b.items && b.items.length) {
+        iHtml = `<div style="margin:12px 0;border:1px solid var(--border);border-radius:10px;overflow:hidden;"><table style="width:100%;border-collapse:collapse;font-size:.79rem;"><thead><tr style="background:var(--surface2);"><th style="padding:7px 10px;text-align:left;">Item</th><th style="padding:7px 10px;text-align:right;">Qty</th><th style="padding:7px 10px;text-align:right;">Rate</th><th style="padding:7px 10px;text-align:right;">Total</th></tr></thead><tbody>`;
+        b.items.forEach(it => { iHtml += `<tr style="border-top:1px solid var(--border)"><td style="padding:6px 10px">${escapeHtmlAttr(it.desc)}</td><td style="padding:6px 10px;text-align:right">${escapeHtmlAttr(it.qty)}</td><td style="padding:6px 10px;text-align:right">${escapeHtmlAttr(it.rate || '')}</td><td style="padding:6px 10px;text-align:right;font-weight:500">${parseInt(it.amount || 0, 10).toLocaleString('en-IN')}</td></tr>`; });
+        iHtml += '</tbody></table></div>';
+    }
 
-  let payHistoryHtml = '';
-  if (b.payments && typeof b.payments === 'object' && Object.keys(b.payments).length > 0) {
-      payHistoryHtml = `<div class="sec-div">Recorded Payments</div>`;
-      Object.entries(b.payments).forEach(([pid, p]) => {
-          if (!p) return;
-          payHistoryHtml += `<div class="d-row" style="align-items:center;">
-              <span>${escapeHtmlAttr(p.date || '')} • <strong>${escapeHtmlAttr(p.mode || 'Cash')}</strong> ${p.note ? `(${escapeHtmlAttr(p.note)})` : ''}</span>
-              <span style="display:flex;align-items:center;gap:8px;">
-                  <strong style="color:var(--green);">NRS ${parseInt(p.amount||0,10).toLocaleString('en-IN')}</strong>
-                  <button class="btn btn-red btn-sm" onclick="reverseBillPayment('${key}','${escapeJsStr(pid)}')" title="Reverse Payment">↩️</button>
-              </span>
-          </div>`;
-      });
-  }
+    let payHistoryHtml = '';
+    if (b.payments && typeof b.payments === 'object' && Object.keys(b.payments).length > 0) {
+        payHistoryHtml = `<div class="sec-div">Recorded Payments</div>`;
+        Object.entries(b.payments).forEach(([pid, p]) => {
+            if (!p) return;
+            payHistoryHtml += `<div class="d-row" style="align-items:center;">
+                <span>${escapeHtmlAttr(p.date || '')} • <strong>${escapeHtmlAttr(p.mode || 'Cash')}</strong> ${p.note ? `(${escapeHtmlAttr(p.note)})` : ''}</span>
+                <span style="display:flex;align-items:center;gap:8px;">
+                    <strong style="color:var(--green);">NRS ${parseInt(p.amount || 0, 10).toLocaleString('en-IN')}</strong>
+                    <button class="btn btn-red btn-sm" onclick="reverseBillPayment('${key}','${escapeJsStr(pid)}')" title="Reverse Payment">↩️</button>
+                </span>
+            </div>`;
+        });
+    }
 
-  const baki=parseInt(b.remaining, 10)||0;
+    const baki = parseInt(b.remaining, 10) || 0;
 
-  document.getElementById('modal-body').innerHTML=`
-    <div class="d-row"><span class="d-label">Date</span><span class="d-val">${escapeHtmlAttr(b.date)} / ${escapeHtmlAttr(b.dateBS||'')}</span></div>
-    ${b.vatBillNo ? `<div class="d-row"><span class="d-label" style="color:var(--accent);">VAT Bill #</span><span class="d-val" style="color:var(--accent);">${escapeHtmlAttr(b.vatBillNo)}</span></div>` : ''}
-    ${b.transportName ? `<div class="d-row"><span class="d-label">🚚 Transport</span><span class="d-val">${escapeHtmlAttr(b.transportName)} ${b.biltiNo ? `(Bilti: ${escapeHtmlAttr(b.biltiNo)})` : ''}</span></div>` : ''}
-    ${iHtml}
-    <div class="d-row"><span class="d-label">Bill Amount</span><span class="d-val">NRS ${parseInt(b.billAmount||0, 10).toLocaleString('en-IN')}</span></div>
-    <div class="d-row"><span class="d-label">Purano Baki</span><span class="d-val">NRS ${parseInt(b.prevBalance || 0, 10).toLocaleString('en-IN')}</span></div>
-    <div class="d-row"><span class="d-label">Paid</span><span class="d-val" style="color:var(--green)">NRS ${parseInt(b.paid||0, 10).toLocaleString('en-IN')}</span></div>
-    <div class="d-row"><span class="d-label" style="color:var(--red)">Remaining</span><span class="d-val" style="color:var(--red)">NRS ${baki.toLocaleString('en-IN')}</span></div>
-    ${payHistoryHtml}
-    <div style="display:flex; gap:8px; margin-top:16px; flex-wrap:wrap;">
-        <button class="btn btn-ghost" style="flex:1; justify-content:center; border-color:var(--accent); color:var(--accent);" onclick="loadBillForEdit('${key}')">✏️ Edit Bill</button>
-        ${baki>0?`<button class="btn btn-green" style="flex:1; justify-content:center;" onclick="openPayModal('${key}','${escapeJsStr(b.customer||'')}',${baki})">💰 Pay</button>`:''}
-        <button class="btn btn-ghost" style="flex:1; justify-content:center; border-color:var(--red); color:var(--red);" onclick="deleteBill('${key}')">🗑️ Delete Bill</button>
-    </div>
-  `;
-  document.getElementById('bill-modal').classList.add('open');
+    document.getElementById('modal-body').innerHTML = `
+        <div class="d-row"><span class="d-label">Date</span><span class="d-val">${escapeHtmlAttr(b.date)} / ${escapeHtmlAttr(b.dateBS || '')}</span></div>
+        ${b.vatBillNo ? `<div class="d-row"><span class="d-label" style="color:var(--accent);">VAT Bill #</span><span class="d-val" style="color:var(--accent);">${escapeHtmlAttr(b.vatBillNo)}</span></div>` : ''}
+        ${b.transportName ? `<div class="d-row"><span class="d-label">🚚 Transport</span><span class="d-val">${escapeHtmlAttr(b.transportName)} ${b.biltiNo ? `(Bilti: ${escapeHtmlAttr(b.biltiNo)})` : ''}</span></div>` : ''}
+        ${iHtml}
+        <div class="d-row"><span class="d-label">Bill Amount</span><span class="d-val">NRS ${parseInt(b.billAmount || 0, 10).toLocaleString('en-IN')}</span></div>
+        <div class="d-row"><span class="d-label">Purano Baki</span><span class="d-val">NRS ${parseInt(b.prevBalance || 0, 10).toLocaleString('en-IN')}</span></div>
+        <div class="d-row"><span class="d-label">Paid</span><span class="d-val" style="color:var(--green)">NRS ${parseInt(b.paid || 0, 10).toLocaleString('en-IN')}</span></div>
+        <div class="d-row"><span class="d-label" style="color:var(--red)">Remaining</span><span class="d-val" style="color:var(--red)">NRS ${baki.toLocaleString('en-IN')}</span></div>
+        ${payHistoryHtml}
+        <div style="display:flex; gap:8px; margin-top:16px; flex-wrap:wrap;">
+            <button class="btn btn-ghost" style="flex:1; justify-content:center; border-color:var(--accent); color:var(--accent);" onclick="loadBillForEdit('${key}')">✏️ Edit Bill</button>
+            ${baki > 0 ? `<button class="btn btn-green" style="flex:1; justify-content:center;" onclick="openPayModal('${key}','${escapeJsStr(b.customer || '')}',${baki})">💰 Pay</button>` : ''}
+            <button class="btn btn-ghost" style="flex:1; justify-content:center; border-color:var(--red); color:var(--red);" onclick="deleteBill('${key}')">🗑️ Delete Bill</button>
+        </div>
+    `;
+    document.getElementById('bill-modal').classList.add('open');
 }
 
-function showCustDetail(name){
-  const cu=cloudCustomers[name] || {};
-  const baki=getCustomerTrueBalance(name);
-  const safeName = escapeJsStr(name);
+function showCustDetail(name) {
+    const cu = cloudCustomers[name] || {};
+    const baki = getCustomerTrueBalance(name);
+    const safeName = escapeJsStr(name);
 
-  let custPaymentsHtml = '';
-  const custBills = getCustomerBillsChronological(name);
-  const recentPayments = [];
-  custBills.forEach(b => {
-      if (b.payments && typeof b.payments === 'object') {
-          Object.entries(b.payments).forEach(([pid, p]) => {
-              if (p) recentPayments.push({ billKey: b.key, invNum: b.invoiceNum, pid, ...p });
-          });
-      }
-  });
+    let custPaymentsHtml = '';
+    const custBills = getCustomerBillsChronological(name);
+    const recentPayments = [];
+    custBills.forEach(b => {
+        if (b.payments && typeof b.payments === 'object') {
+            Object.entries(b.payments).forEach(([pid, p]) => {
+                if (p) recentPayments.push({ billKey: b.key, invNum: b.invoiceNum, pid, ...p });
+            });
+        }
+    });
 
-  if (recentPayments.length > 0) {
-      custPaymentsHtml = `<div class="sec-div">Recent Ledger Payments</div>`;
-      recentPayments.slice(-5).reverse().forEach(p => {
-          custPaymentsHtml += `<div class="d-row" style="align-items:center;font-size:0.8rem;">
-              <span>${escapeHtmlAttr(p.date || '')} (${escapeHtmlAttr(p.mode || 'Cash')}) #${escapeHtmlAttr(p.invNum)}</span>
-              <span style="display:flex;align-items:center;gap:6px;">
-                  <strong style="color:var(--green);">NRS ${parseInt(p.amount||0,10).toLocaleString('en-IN')}</strong>
-                  <button class="btn btn-red btn-sm" onclick="reverseBillPayment('${p.billKey}','${escapeJsStr(p.pid)}')">↩️</button>
-              </span>
-          </div>`;
-      });
-  }
+    if (recentPayments.length > 0) {
+        custPaymentsHtml = `<div class="sec-div">Recent Ledger Payments</div>`;
+        recentPayments.slice(-5).reverse().forEach(p => {
+            custPaymentsHtml += `<div class="d-row" style="align-items:center;font-size:0.8rem;">
+                <span>${escapeHtmlAttr(p.date || '')} (${escapeHtmlAttr(p.mode || 'Cash')}) #${escapeHtmlAttr(p.invNum)}</span>
+                <span style="display:flex;align-items:center;gap:6px;">
+                    <strong style="color:var(--green);">NRS ${parseInt(p.amount || 0, 10).toLocaleString('en-IN')}</strong>
+                    <button class="btn btn-red btn-sm" onclick="reverseBillPayment('${p.billKey}','${escapeJsStr(p.pid)}')">↩️</button>
+                </span>
+            </div>`;
+        });
+    }
 
-  document.getElementById('modal-title').innerText=`👤 ${name}`;
-  document.getElementById('modal-body').innerHTML=`
-    <div class="d-row"><span class="d-label">📞 Phone</span><span class="d-val">${escapeHtmlAttr(cu.phone||'—')}</span></div>
-    <div class="d-row"><span class="d-label">📍 Address</span><span class="d-val">${escapeHtmlAttr(cu.address||'—')}</span></div>
-    <div class="d-row" style="font-size:.92rem;font-weight:700"><span class="d-label" style="color:${baki>0?'var(--red)':'var(--green)'}">🔴 Total Baki</span><span class="d-val" style="color:${baki>0?'var(--red)':'var(--green)'}">NRS ${baki.toLocaleString('en-IN')}</span></div>
-    ${custPaymentsHtml}
-    <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:12px; border-color:var(--accent); color:var(--accent);" onclick="showLedgerStatement('${safeName}')">📜 View Statement of Account</button>
-    <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:8px;" onclick="openLedgerAdjustmentModal('${safeName}')">⚖️ Adjust / Fix Legacy Baki</button>
-    ${baki>0?`<button class="btn btn-green" style="width:100%;justify-content:center;margin-top:8px;" onclick="payFromLedger('${safeName}',${baki})">💰 Record Payment (FIFO)</button>`:''}
-    <button class="btn btn-red" style="width:100%;justify-content:center;margin-top:8px;" onclick="deleteCustomer('${safeName}')">🗑️ Delete Customer</button>
-  `;
-  document.getElementById('bill-modal').classList.add('open');
+    document.getElementById('modal-title').innerText = `👤 ${name}`;
+    document.getElementById('modal-body').innerHTML = `
+        <div class="d-row"><span class="d-label">📞 Phone</span><span class="d-val">${escapeHtmlAttr(cu.phone || '—')}</span></div>
+        <div class="d-row"><span class="d-label">📍 Address</span><span class="d-val">${escapeHtmlAttr(cu.address || '—')}</span></div>
+        <div class="d-row" style="font-size:.92rem;font-weight:700"><span class="d-label" style="color:${baki > 0 ? 'var(--red)' : 'var(--green)'}">🔴 Total Baki</span><span class="d-val" style="color:${baki > 0 ? 'var(--red)' : 'var(--green)'}">NRS ${baki.toLocaleString('en-IN')}</span></div>
+        ${custPaymentsHtml}
+        <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:12px; border-color:var(--accent); color:var(--accent);" onclick="showLedgerStatement('${safeName}')">📜 View Statement of Account</button>
+        <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:8px;" onclick="openLedgerAdjustmentModal('${safeName}')">⚖️ Adjust / Fix Legacy Baki</button>
+        ${baki > 0 ? `<button class="btn btn-green" style="width:100%;justify-content:center;margin-top:8px;" onclick="payFromLedger('${safeName}',${baki})">💰 Record Payment (FIFO)</button>` : ''}
+        <button class="btn btn-red" style="width:100%;justify-content:center;margin-top:8px;" onclick="deleteCustomer('${safeName}')">🗑️ Delete Customer</button>
+    `;
+    document.getElementById('bill-modal').classList.add('open');
 }
 
 // ============================================================
@@ -2649,10 +2963,10 @@ function showLedgerStatement(custName) {
 function shareStatementWA() {
     const custName = document.getElementById('ls-cust-name').innerText;
     const cu = cloudCustomers[custName];
-    if(!cu || !cu.phone) { alert("No phone number found for this customer."); return; }
+    if (!cu || !cu.phone) { alert("No phone number found for this customer."); return; }
     const baki = getCustomerTrueBalance(custName);
     const msg = `🏪 *Rabi Kapada Pasal*\n\nNamaste *${custName}*,\nAccount Summary:\n🔴 *Total Due: NRS ${baki.toLocaleString('en-IN')}*`;
-    window.open('https://wa.me/'+cu.phone.replace(/\D/g,'')+'?text='+encodeURIComponent(msg),'_blank');
+    window.open('https://wa.me/' + cu.phone.replace(/\D/g, '') + '?text=' + encodeURIComponent(msg), '_blank');
 }
 
 function downloadLedgerStatement() {
@@ -2682,33 +2996,33 @@ function downloadLedgerStatementPDF() {
     downloadElementAsPDF(targetElement, `Statement-${safeCust}.pdf`);
 }
 
-function payFromLedger(name, baki){
-  _payCust = name;
-  _payKey = '';
+function payFromLedger(name, baki) {
+    _payCust = name;
+    _payKey = '';
 
-  document.getElementById('pay-modal-title').innerText = `💰 Payment — ${name}`;
-  document.getElementById('pay-baki-display').innerText = `NRS ${Math.round(baki).toLocaleString('en-IN')}`;
-  document.getElementById('pay-amount-inp').value = '';
-  document.getElementById('pay-note-inp').value = '';
-  document.getElementById('pay-date-inp').value = todayStr;
-  if (document.getElementById('pay-mode-inp')) document.getElementById('pay-mode-inp').value = 'Cash';
+    document.getElementById('pay-modal-title').innerText = `💰 Payment — ${name}`;
+    document.getElementById('pay-baki-display').innerText = `NRS ${Math.round(baki).toLocaleString('en-IN')}`;
+    document.getElementById('pay-amount-inp').value = '';
+    document.getElementById('pay-note-inp').value = '';
+    document.getElementById('pay-date-inp').value = todayStr;
+    if (document.getElementById('pay-mode-inp')) document.getElementById('pay-mode-inp').value = 'Cash';
 
-  closeModal('bill-modal');
-  document.getElementById('pay-modal').classList.add('open');
+    closeModal('bill-modal');
+    document.getElementById('pay-modal').classList.add('open');
 }
 
-function openPayModal(key, cust, baki){
-  _payKey = key;
-  _payCust = cust;
-  document.getElementById('pay-modal-title').innerText = `💰 Payment — ${cust}`;
-  document.getElementById('pay-baki-display').innerText = `NRS ${Math.round(baki).toLocaleString('en-IN')}`;
-  document.getElementById('pay-amount-inp').value = '';
-  document.getElementById('pay-note-inp').value = '';
-  document.getElementById('pay-date-inp').value = todayStr;
-  if (document.getElementById('pay-mode-inp')) document.getElementById('pay-mode-inp').value = 'Cash';
+function openPayModal(key, cust, baki) {
+    _payKey = key;
+    _payCust = cust;
+    document.getElementById('pay-modal-title').innerText = `💰 Payment — ${cust}`;
+    document.getElementById('pay-baki-display').innerText = `NRS ${Math.round(baki).toLocaleString('en-IN')}`;
+    document.getElementById('pay-amount-inp').value = '';
+    document.getElementById('pay-note-inp').value = '';
+    document.getElementById('pay-date-inp').value = todayStr;
+    if (document.getElementById('pay-mode-inp')) document.getElementById('pay-mode-inp').value = 'Cash';
 
-  closeModal('bill-modal');
-  document.getElementById('pay-modal').classList.add('open');
+    closeModal('bill-modal');
+    document.getElementById('pay-modal').classList.add('open');
 }
 
 // ============================================================
@@ -2727,81 +3041,81 @@ function applyPaymentToSingleBill(bill, allocAmt, payDate, payMode, note) {
     queueDatabaseWrite(`nwh/bills/${bill.key}/payments/${payId}`, 'set', entry);
 }
 
-function confirmPayment(){
-  const amount = parseFloat(document.getElementById('pay-amount-inp').value) || 0;
-  const note = document.getElementById('pay-note-inp').value.trim();
-  const payDate = document.getElementById('pay-date-inp').value || todayStr;
-  const payMode = document.getElementById('pay-mode-inp') ? document.getElementById('pay-mode-inp').value : 'Cash';
+function confirmPayment() {
+    const amount = parseFloat(document.getElementById('pay-amount-inp').value) || 0;
+    const note = document.getElementById('pay-note-inp').value.trim();
+    const payDate = document.getElementById('pay-date-inp').value || todayStr;
+    const payMode = document.getElementById('pay-mode-inp') ? document.getElementById('pay-mode-inp').value : 'Cash';
 
-  if(amount <= 0){ alert('Enter a valid amount'); return; }
+    if (amount <= 0) { alert('Enter a valid amount'); return; }
 
-  const custBills = _payCust ? getCustomerBillsChronological(_payCust) : [];
+    const custBills = _payCust ? getCustomerBillsChronological(_payCust) : [];
 
-  if (_payKey) {
-      const specificBill = allBills.find(b => b.key === _payKey);
-      if (specificBill) {
-          const billOwnUnpaid = Math.max(0, (parseFloat(specificBill.billAmount) || 0) - (parseFloat(specificBill.paid) || 0));
-          const directAlloc = custBills.length > 1 && billOwnUnpaid > 0 ? Math.min(amount, billOwnUnpaid) : amount;
-          applyPaymentToSingleBill(specificBill, directAlloc, payDate, payMode, note);
+    if (_payKey) {
+        const specificBill = allBills.find(b => b.key === _payKey);
+        if (specificBill) {
+            const billOwnUnpaid = Math.max(0, (parseFloat(specificBill.billAmount) || 0) - (parseFloat(specificBill.paid) || 0));
+            const directAlloc = custBills.length > 1 && billOwnUnpaid > 0 ? Math.min(amount, billOwnUnpaid) : amount;
+            applyPaymentToSingleBill(specificBill, directAlloc, payDate, payMode, note);
 
-          let leftover = amount - directAlloc;
-          if (leftover > 0 && custBills.length > 1) {
-              for (const b of custBills) {
-                  if (b.key === specificBill.key || leftover <= 0) continue;
-                  const bUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
-                  if (bUnpaid > 0) {
-                      const spill = Math.min(leftover, bUnpaid);
-                      applyPaymentToSingleBill(b, spill, payDate, payMode, note);
-                      leftover -= spill;
-                  }
-              }
-              if (leftover > 0) {
-                  const latest = custBills[custBills.length - 1];
-                  applyPaymentToSingleBill(latest, leftover, payDate, payMode, note);
-              }
-          }
-      }
-  } else if (custBills.length > 0) {
-      let remainingToAllocate = amount;
-      for (const b of custBills) {
-          if (remainingToAllocate <= 0) break;
-          const bOwnUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
-          if (bOwnUnpaid > 0) {
-              const alloc = Math.min(remainingToAllocate, bOwnUnpaid);
-              applyPaymentToSingleBill(b, alloc, payDate, payMode, note);
-              remainingToAllocate -= alloc;
-          }
-      }
-      if (remainingToAllocate > 0) {
-          const latestBill = custBills[custBills.length - 1];
-          applyPaymentToSingleBill(latestBill, remainingToAllocate, payDate, payMode, note);
-      }
-  }
+            let leftover = amount - directAlloc;
+            if (leftover > 0 && custBills.length > 1) {
+                for (const b of custBills) {
+                    if (b.key === specificBill.key || leftover <= 0) continue;
+                    const bUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
+                    if (bUnpaid > 0) {
+                        const spill = Math.min(leftover, bUnpaid);
+                        applyPaymentToSingleBill(b, spill, payDate, payMode, note);
+                        leftover -= spill;
+                    }
+                }
+                if (leftover > 0) {
+                    const latest = custBills[custBills.length - 1];
+                    applyPaymentToSingleBill(latest, leftover, payDate, payMode, note);
+                }
+            }
+        }
+    } else if (custBills.length > 0) {
+        let remainingToAllocate = amount;
+        for (const b of custBills) {
+            if (remainingToAllocate <= 0) break;
+            const bOwnUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
+            if (bOwnUnpaid > 0) {
+                const alloc = Math.min(remainingToAllocate, bOwnUnpaid);
+                applyPaymentToSingleBill(b, alloc, payDate, payMode, note);
+                remainingToAllocate -= alloc;
+            }
+        }
+        if (remainingToAllocate > 0) {
+            const latestBill = custBills[custBills.length - 1];
+            applyPaymentToSingleBill(latestBill, remainingToAllocate, payDate, payMode, note);
+        }
+    }
 
-  let finalBal = 0;
-  if (_payCust) {
-      if (custBills.length > 0) {
-          finalBal = recalculateCustomerLedger(_payCust);
-      } else {
-          const currentCustBal = getCustomerTrueBalance(_payCust);
-          finalBal = Math.max(0, Math.round(currentCustBal - amount));
-          if (!cloudCustomers[_payCust]) cloudCustomers[_payCust] = {};
-          cloudCustomers[_payCust].balance = finalBal.toString();
-          cloudCustomers[_payCust].openingBalance = finalBal.toString();
-          queueDatabaseWrite('nwh/customers/' + _payCust, 'set', cloudCustomers[_payCust]);
-      }
+    let finalBal = 0;
+    if (_payCust) {
+        if (custBills.length > 0) {
+            finalBal = recalculateCustomerLedger(_payCust);
+        } else {
+            const currentCustBal = getCustomerTrueBalance(_payCust);
+            finalBal = Math.max(0, Math.round(currentCustBal - amount));
+            if (!cloudCustomers[_payCust]) cloudCustomers[_payCust] = {};
+            cloudCustomers[_payCust].balance = finalBal.toString();
+            cloudCustomers[_payCust].openingBalance = finalBal.toString();
+            queueDatabaseWrite('nwh/customers/' + _payCust, 'set', cloudCustomers[_payCust]);
+        }
 
-      document.getElementById('rec-date').innerText = payDate;
-      document.getElementById('rec-cust').innerText = _payCust;
-      if (document.getElementById('rec-mode')) document.getElementById('rec-mode').innerText = payMode;
-      document.getElementById('rec-amt').innerText = Math.round(amount).toLocaleString('en-IN');
-      document.getElementById('rec-baki').innerText = Math.round(finalBal).toLocaleString('en-IN');
-      document.getElementById('rec-note').innerText = note || '—';
-  }
+        document.getElementById('rec-date').innerText = payDate;
+        document.getElementById('rec-cust').innerText = _payCust;
+        if (document.getElementById('rec-mode')) document.getElementById('rec-mode').innerText = payMode;
+        document.getElementById('rec-amt').innerText = Math.round(amount).toLocaleString('en-IN');
+        document.getElementById('rec-baki').innerText = Math.round(finalBal).toLocaleString('en-IN');
+        document.getElementById('rec-note').innerText = note || '—';
+    }
 
-  closeModal('pay-modal');
-  document.getElementById('receipt-modal').classList.add('open');
-  scheduleRender();
+    closeModal('pay-modal');
+    document.getElementById('receipt-modal').classList.add('open');
+    scheduleRender();
 }
 
 function shareReceiptWA() {
@@ -2810,10 +3124,10 @@ function shareReceiptWA() {
     const mode = document.getElementById('rec-mode') ? document.getElementById('rec-mode').innerText : 'Cash';
     const note = document.getElementById('rec-note').innerText;
     let msg = `🏪 *Rabi Kapada Pasal*\n✅ Payment Received: *NRS ${amt}* (${mode})\n🔴 Remaining Baki: *NRS ${baki}*`;
-    if(note !== '—') msg += `\n📝 Note: ${note}`;
+    if (note !== '—') msg += `\n📝 Note: ${note}`;
 
     const phone = cloudCustomers[_payCust]?.phone || '';
-    window.open('https://wa.me/'+phone.replace(/\D/g,'')+'?text='+encodeURIComponent(msg),'_blank');
+    window.open('https://wa.me/' + phone.replace(/\D/g, '') + '?text=' + encodeURIComponent(msg), '_blank');
 }
 
 function shareReceiptImageNative() {
@@ -2834,91 +3148,90 @@ function downloadReceiptImage() {
     });
 }
 
-function closeModal(id){document.getElementById(id).classList.remove('open');}
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
 // ============================================================
 // DOM VIRTUALIZATION FOR HISTORY & LEDGER
 // ============================================================
-function renderHistory(){
-  const c = document.getElementById('history-container');
-  if(!c) return;
-  if(!allBills || !allBills.length) { c.innerHTML=`<div class="empty-state">No bills yet</div>`; return; }
+function renderHistory() {
+    const c = document.getElementById('history-container');
+    if (!c) return;
+    if (!allBills || !allBills.length) { c.innerHTML = `<div class="empty-state">No bills yet</div>`; return; }
 
-  const frag = document.createDocumentFragment();
-  const table = document.createElement('table');
-  table.className = 'h-table';
-  table.innerHTML = `<thead><tr><th>#</th><th>Customer</th><th>Bill</th><th>Paid</th><th>Baki</th></tr></thead>`;
-  const tbody = document.createElement('tbody');
+    const frag = document.createDocumentFragment();
+    const table = document.createElement('table');
+    table.className = 'h-table';
+    table.innerHTML = `<thead><tr><th>#</th><th>Customer</th><th>Bill</th><th>Paid</th><th>Baki</th></tr></thead>`;
+    const tbody = document.createElement('tbody');
 
-  for (let i = allBills.length - 1; i >= 0; i--) {
-      const b = allBills[i];
-      const baki = parseInt(b.remaining, 10) || 0;
-      const tr = document.createElement('tr');
-      tr.onclick = () => showBillDetail(b.key);
-      tr.innerHTML = `
-        <td><span style="font-weight:700;color:var(--accent)">#${escapeHtmlAttr(b.invoiceNum)}</span><br><span style="font-size:10px">${escapeHtmlAttr(b.date)}</span></td>
-        <td><strong>${escapeHtmlAttr(b.customer)}</strong>${b.transportName ? `<br><span style="font-size:10px;color:var(--text3);">🚚 ${escapeHtmlAttr(b.transportName)}</span>` : ''}</td>
-        <td>NRS ${parseInt(b.billAmount || 0, 10).toLocaleString('en-IN')}</td>
-        <td style="color:var(--green)">${parseInt(b.paid || 0, 10).toLocaleString('en-IN')}</td>
-        <td><span class="badge ${baki>0?'b-red':'b-green'}">${baki.toLocaleString('en-IN')}</span></td>
-      `;
-      tbody.appendChild(tr);
-  }
-  
-  table.appendChild(tbody);
-  frag.appendChild(table);
-  c.innerHTML = '';
-  c.appendChild(frag);
+    for (let i = allBills.length - 1; i >= 0; i--) {
+        const b = allBills[i];
+        const baki = parseInt(b.remaining, 10) || 0;
+        const tr = document.createElement('tr');
+        tr.onclick = () => showBillDetail(b.key);
+        tr.innerHTML = `
+            <td><span style="font-weight:700;color:var(--accent)">#${escapeHtmlAttr(b.invoiceNum)}</span><br><span style="font-size:10px">${escapeHtmlAttr(b.date)}</span></td>
+            <td><strong>${escapeHtmlAttr(b.customer)}</strong>${b.transportName ? `<br><span style="font-size:10px;color:var(--text3);">🚚 ${escapeHtmlAttr(b.transportName)}</span>` : ''}</td>
+            <td>NRS ${parseInt(b.billAmount || 0, 10).toLocaleString('en-IN')}</td>
+            <td style="color:var(--green)">${parseInt(b.paid || 0, 10).toLocaleString('en-IN')}</td>
+            <td><span class="badge ${baki > 0 ? 'b-red' : 'b-green'}">${baki.toLocaleString('en-IN')}</span></td>
+        `;
+        tbody.appendChild(tr);
+    }
+
+    table.appendChild(tbody);
+    frag.appendChild(table);
+    c.innerHTML = '';
+    c.appendChild(frag);
 }
 
-function renderLedger(resetLimit = false){
-  const c = document.getElementById('ledger-container');
-  if(!c) return;
+function renderLedger(resetLimit = false) {
+    const c = document.getElementById('ledger-container');
+    if (!c) return;
 
-  const allCustNames = new Set(Object.keys(cloudCustomers || {}));
-  if (Array.isArray(allBills)) {
-      allBills.forEach(b => { if (b && b.customer) allCustNames.add(b.customer); });
-  }
+    const allCustNames = new Set(Object.keys(cloudCustomers || {}));
+    if (Array.isArray(allBills)) {
+        allBills.forEach(b => { if (b && b.customer) allCustNames.add(b.customer); });
+    }
 
-  if(!allCustNames.size) { c.innerHTML=`<div class="empty-state">No customers yet</div>`; return; }
+    if (!allCustNames.size) { c.innerHTML = `<div class="empty-state">No customers yet</div>`; return; }
 
-  let totalMarketBaki = 0;
-  const frag = document.createDocumentFragment();
-  
-  Array.from(allCustNames).sort().forEach(name => {
-    const cu = cloudCustomers[name] || {};
-    const baki = getCustomerTrueBalance(name);
-    if (baki > 0) totalMarketBaki += baki;
-    const safeName = escapeJsStr(name);
-    const attrName = escapeHtmlAttr(name);
-    
-    const div = document.createElement('div');
-    div.className = 'ledger-card';
-    div.onclick = () => showCustDetail(safeName);
-    div.innerHTML = `<div style="flex:1; pointer-events:none;"><div class="lc-name">${attrName}</div><div class="lc-phone" style="margin-top:2px;">${escapeHtmlAttr(cu.phone||'—')}</div></div><div style="text-align:right; pointer-events:none;"><div class="lc-baki ${baki>0?'due':'ok'}">NRS ${Math.round(baki).toLocaleString('en-IN')}</div><span class="badge ${baki>0?'b-red':'b-green'}">${baki>0?'Due':'Cleared'}</span></div>`;
-    frag.appendChild(div);
-  });
-  
-  c.innerHTML = '';
-  c.appendChild(frag);
+    let totalMarketBaki = 0;
+    const frag = document.createDocumentFragment();
 
-  const totalBadge = document.getElementById('ledger-total-badge');
-  if (totalBadge) {
-      totalBadge.innerText = `Total Due: NRS ${Math.round(totalMarketBaki).toLocaleString('en-IN')}`;
-  }
+    Array.from(allCustNames).sort().forEach(name => {
+        const cu = cloudCustomers[name] || {};
+        const baki = getCustomerTrueBalance(name);
+        if (baki > 0) totalMarketBaki += baki;
+        const attrName = escapeHtmlAttr(name);
+
+        const div = document.createElement('div');
+        div.className = 'ledger-card';
+        div.onclick = () => showCustDetail(name);
+        div.innerHTML = `<div style="flex:1; pointer-events:none;"><div class="lc-name">${attrName}</div><div class="lc-phone" style="margin-top:2px;">${escapeHtmlAttr(cu.phone || '—')}</div></div><div style="text-align:right; pointer-events:none;"><div class="lc-baki ${baki > 0 ? 'due' : 'ok'}">NRS ${Math.round(baki).toLocaleString('en-IN')}</div><span class="badge ${baki > 0 ? 'b-red' : 'b-green'}">${baki > 0 ? 'Due' : 'Cleared'}</span></div>`;
+        frag.appendChild(div);
+    });
+
+    c.innerHTML = '';
+    c.appendChild(frag);
+
+    const totalBadge = document.getElementById('ledger-total-badge');
+    if (totalBadge) {
+        totalBadge.innerText = `Total Due: NRS ${Math.round(totalMarketBaki).toLocaleString('en-IN')}`;
+    }
 }
 
 // ============================================================
 // SERVICE WORKER REGISTRATION (AUTO-CACHE CLEARING)
 // ============================================================
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', async () => {
-    try {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      for (const reg of regs) await reg.update();
-      await navigator.serviceWorker.register('./sw.js?v=46');
-    } catch (err) {
-      console.warn('ServiceWorker update failed:', err);
-    }
-  });
+    window.addEventListener('load', async () => {
+        try {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            for (const reg of regs) await reg.update();
+            await navigator.serviceWorker.register('./sw.js');
+        } catch (err) {
+            console.warn('ServiceWorker update failed:', err);
+        }
+    });
 }
