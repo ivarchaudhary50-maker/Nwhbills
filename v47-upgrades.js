@@ -1,0 +1,1156 @@
+// ============================================================
+// RABI KAPADA PASAL - v47.0 UPGRADES MODULE (LOADS AFTER app.js)
+// ============================================================
+
+const V47_CACHE_DB = 'RabiKapadaCache_v47';
+const V47_CACHE_STORE = 'snapshots';
+const V47_SIG_KEY = 'rkp_saved_signature_v47';
+const V47_AUTOSIG_KEY = 'rkp_auto_sig_enabled_v47';
+
+let v47CacheDb = null;
+let v47SnapshotSaveTimer = null;
+let v47HistoryLimit = 50;
+let v47LedgerLimit = 50;
+let v47LedgerDueOnly = true;
+let v47LedgerSort = 'baki'; // 'baki' | 'name'
+let v47PreviewReadOnlyBill = null;
+let v47NormalPreviewFooterHTML = '';
+let v47AutoSigEnabled = safeGetLocal(V47_AUTOSIG_KEY) !== '0';
+
+// ============================================================
+// 1. INSTANT STARTUP READ-CACHE (INDEXEDDB)
+// ============================================================
+function v47OpenCacheDB() {
+    return new Promise((resolve) => {
+        if (v47CacheDb) return resolve(v47CacheDb);
+        if (!('indexedDB' in window)) return resolve(null);
+        const req = indexedDB.open(V47_CACHE_DB, 1);
+        req.onupgradeneeded = (e) => {
+            const d = e.target.result;
+            if (!d.objectStoreNames.contains(V47_CACHE_STORE)) {
+                d.createObjectStore(V47_CACHE_STORE, { keyPath: 'id' });
+            }
+        };
+        req.onsuccess = (e) => { v47CacheDb = e.target.result; resolve(v47CacheDb); };
+        req.onerror = () => resolve(null);
+    });
+}
+
+function v47ScheduleSnapshotSave() {
+    if (v47SnapshotSaveTimer) clearTimeout(v47SnapshotSaveTimer);
+    v47SnapshotSaveTimer = setTimeout(async () => {
+        const d = await v47OpenCacheDB();
+        if (!d) return;
+        const payload = {
+            id: 'main',
+            savedAt: Date.now(),
+            nextInvoiceNumber: cloudNextInvoice,
+            customers: cloudCustomers || {},
+            bills: Array.from(allBillsMap.values()),
+            pokas: Array.from(allPokasMap.values()),
+            inventory: inventoryList || []
+        };
+        try {
+            const tx = d.transaction(V47_CACHE_STORE, 'readwrite');
+            tx.objectStore(V47_CACHE_STORE).put(payload);
+        } catch (e) {}
+    }, 1000);
+}
+
+async function v47LoadSnapshotCache() {
+    const d = await v47OpenCacheDB();
+    if (!d) return;
+    return new Promise((resolve) => {
+        try {
+            const tx = d.transaction(V47_CACHE_STORE, 'readonly');
+            const req = tx.objectStore(V47_CACHE_STORE).get('main');
+            req.onsuccess = () => {
+                const snap = req.result;
+                // Only apply cache if Firebase hasn't already populated memory
+                if (snap && allBillsMap.size === 0 && Object.keys(cloudCustomers || {}).length === 0) {
+                    if (snap.customers) cloudCustomers = snap.customers;
+                    if (Array.isArray(snap.bills)) {
+                        snap.bills.forEach(b => { if (b && b.key) allBillsMap.set(b.key, b); });
+                    }
+                    if (Array.isArray(snap.pokas)) {
+                        snap.pokas.forEach(p => { if (p && p.key) allPokasMap.set(p.key, p); });
+                    }
+                    if (Array.isArray(snap.inventory) && !inventoryLoadedFromCloud) {
+                        inventoryList = snap.inventory;
+                        renderInventory();
+                        renderInventoryCatalog();
+                        buildCategoryFilters();
+                    }
+                    if (snap.nextInvoiceNumber) {
+                        cloudNextInvoice = Math.max(cloudNextInvoice, parseInt(snap.nextInvoiceNumber, 10) || 1001);
+                    }
+                    forceRenderAll();
+                    forceRenderPokas();
+                }
+                resolve();
+            };
+            req.onerror = () => resolve();
+        } catch (e) { resolve(); }
+    });
+}
+
+// ============================================================
+// 2. DUPLICATE INVOICE NUMBER GUARD
+// ============================================================
+function v47GetSafeNextInvoiceNumber() {
+    let maxInv = 1000;
+    allBills.forEach(b => {
+        const n = parseInt(b && b.invoiceNum, 10);
+        if (!isNaN(n) && n > maxInv) maxInv = n;
+    });
+    return Math.max(parseInt(cloudNextInvoice, 10) || 1001, maxInv + 1, 1001);
+}
+
+const _v46ForceRenderAll = forceRenderAll;
+forceRenderAll = function() {
+    _v46ForceRenderAll();
+    const safeNext = v47GetSafeNextInvoiceNumber();
+    if (safeNext > cloudNextInvoice) {
+        cloudNextInvoice = safeNext;
+        safeSetLocal('nwh_next_inv', String(cloudNextInvoice));
+    }
+    if (!editBillKey) {
+        const el = document.getElementById('invoice-number');
+        if (el) el.innerText = cloudNextInvoice;
+    }
+    v47ScheduleSnapshotSave();
+};
+
+const _v46ForceRenderPokas = forceRenderPokas;
+forceRenderPokas = function() {
+    _v46ForceRenderPokas();
+    v47ScheduleSnapshotSave();
+};
+
+// ============================================================
+// 3. VISIBLE FAILED-SYNC ALERT + RETRY MODAL
+// ============================================================
+function v47GetFailedWrites() {
+    try { return JSON.parse(safeGetLocal('nwh_failed_writes') || '[]'); } catch (e) { return []; }
+}
+
+const _v46UpdateSyncBadge = updateSyncBadge;
+updateSyncBadge = function() {
+    _v46UpdateSyncBadge();
+    const failed = v47GetFailedWrites();
+    let btn = document.getElementById('v47-failed-badge');
+    const navActions = document.querySelector('.nav-actions');
+    if (failed.length > 0 && navActions) {
+        if (!btn) {
+            btn = document.createElement('button');
+            btn.id = 'v47-failed-badge';
+            btn.className = 'sync-badge';
+            btn.style.cssText = 'background:#dc2626;border-color:#fca5a5;color:#fff;font-weight:800;';
+            btn.onclick = v47OpenFailedSyncModal;
+            navActions.prepend(btn);
+        }
+        btn.innerText = `⚠️ Failed (${failed.length})`;
+        btn.style.display = 'inline-block';
+    } else if (btn) {
+        btn.style.display = 'none';
+    }
+};
+
+function v47OpenFailedSyncModal() {
+    const failed = v47GetFailedWrites();
+    const body = document.getElementById('v47-failed-body');
+    if (!body) return;
+    if (failed.length === 0) {
+        body.innerHTML = '<div class="empty-state">All writes synced cleanly!</div>';
+    } else {
+        body.innerHTML = failed.slice().reverse().map(f => `
+            <div class="d-row" style="flex-direction:column;gap:3px;">
+                <div style="display:flex;justify-content:space-between;font-size:0.78rem;">
+                    <strong>${escapeHtmlAttr(f.method || '')} → ${escapeHtmlAttr(f.path || '')}</strong>
+                    <span style="color:var(--text3);">${f.failedAt ? new Date(f.failedAt).toLocaleString() : ''}</span>
+                </div>
+                <div style="font-size:0.74rem;color:var(--red);">${escapeHtmlAttr(f.error || 'Unknown error')}</div>
+            </div>
+        `).join('');
+    }
+    document.getElementById('v47-failed-modal').classList.add('open');
+}
+
+function v47RetryFailedWrites() {
+    const failed = v47GetFailedWrites();
+    if (!failed.length) { closeModal('v47-failed-modal'); return; }
+    safeSetLocal('nwh_failed_writes', '[]');
+    failed.forEach(item => {
+        queueDatabaseWrite(item.path, item.method, item.data);
+    });
+    updateSyncBadge();
+    closeModal('v47-failed-modal');
+    alert(`🔄 Re-queued ${failed.length} write(s) for sync.`);
+}
+
+function v47ClearFailedWrites() {
+    if (!confirm('Clear the failed-sync log? (Only do this if you no longer need those retries)')) return;
+    safeSetLocal('nwh_failed_writes', '[]');
+    updateSyncBadge();
+    closeModal('v47-failed-modal');
+}
+
+// ============================================================
+// 4. SAVED AUTO-SIGNATURE + READ-ONLY BILL PREVIEW
+// ============================================================
+function v47GetSavedSig() {
+    return safeGetLocal(V47_SIG_KEY) || '';
+}
+
+function v47ToggleAutoSig() {
+    v47AutoSigEnabled = !v47AutoSigEnabled;
+    safeSetLocal(V47_AUTOSIG_KEY, v47AutoSigEnabled ? '1' : '0');
+    const btn = document.getElementById('v47-autosig-btn');
+    if (btn) btn.innerText = v47AutoSigEnabled ? '✍️ Auto-Sign: ON' : '✍️ Auto-Sign: OFF';
+    const img = document.getElementById('bill-sig-img');
+    const signBtn = document.getElementById('sign-btn');
+    if (v47AutoSigEnabled && v47GetSavedSig() && img) {
+        img.src = v47GetSavedSig();
+        img.style.display = 'block';
+        if (signBtn) signBtn.innerText = '✏️ Change Sig';
+    } else if (!v47AutoSigEnabled && img) {
+        img.src = EMPTY_IMG;
+        img.style.display = 'none';
+        if (signBtn) signBtn.innerText = '✏️ Tap to Sign';
+    }
+}
+
+saveLargeSignature = function() {
+    if (!sigPadCanvas) return;
+    const dataUrl = sigPadCanvas.toDataURL('image/png');
+    safeSetLocal(V47_SIG_KEY, dataUrl);
+    const img = document.getElementById('bill-sig-img');
+    if (img) {
+        img.src = dataUrl;
+        img.style.display = 'block';
+    }
+    const signBtn = document.getElementById('sign-btn');
+    if (signBtn) signBtn.innerText = '✏️ Change Sig';
+    closeModal('sig-pad-modal');
+};
+
+clearSignature = function() {
+    const img = document.getElementById('bill-sig-img');
+    if (img) {
+        img.src = EMPTY_IMG;
+        img.style.display = 'none';
+    }
+    const signBtn = document.getElementById('sign-btn');
+    if (signBtn) signBtn.innerText = '✏️ Tap to Sign';
+};
+
+// Override generatePreviewHTML so Subtotal always comes from bill.items (accurate for old bills!)
+// and Auto-Signature stamps cleanly
+generatePreviewHTML = function(bill) {
+    let rowsHtml = '';
+    let computedItemsSub = 0;
+    (bill.items || []).forEach((it) => {
+        const amt = parseFloat(it.amount) || ((parseFloat(it.qty) || 0) * (parseFloat(it.rate) || 0));
+        computedItemsSub += amt;
+        rowsHtml += `<tr style="border-bottom: 1px solid #f1f5f9;">
+            <td style="padding: 8px 6px; font-size: 12.5px; color: #1a1f36; font-weight: 500; width: 44%; word-break: break-word;">${escapeHtmlAttr(it.desc)}</td>
+            <td style="padding: 8px 4px; font-size: 12px; color: #8892b0; text-align: center; width: 10%;">${escapeHtmlAttr(it.code || '—')}</td>
+            <td style="padding: 8px 4px; font-size: 12.5px; color: #1a1f36; text-align: right; width: 13%;">${escapeHtmlAttr(it.qty)}</td>
+            <td style="padding: 8px 4px; font-size: 12.5px; color: #1a1f36; text-align: right; width: 14%;">${escapeHtmlAttr(it.rate)}</td>
+            <td style="padding: 8px 6px; font-size: 12.5px; color: #000000; text-align: right; font-weight: 800; width: 19%;">${Math.round(amt).toLocaleString('en-IN')}</td>
+        </tr>`;
+    });
+
+    const bizName = document.getElementById('biz-name')?.innerText || 'Rabi Kapada Pasal';
+    const savedSig = v47AutoSigEnabled ? v47GetSavedSig() : '';
+    const sigSrc = savedSig || EMPTY_IMG;
+    const sigDisplay = savedSig ? 'block' : 'none';
+    const signBtnLabel = savedSig ? '✏️ Change Sig' : '✏️ Tap to Sign';
+
+    const htmlString = `<div style="padding: 10px; width: 100%; overflow-x: auto; background: #e2e8f0; -webkit-overflow-scrolling: touch;">
+        <div id="actual-bill-to-render" style="width: 560px; min-width: 560px; min-height: 820px; display: flex; flex-direction: column; justify-content: space-between; background: #ffffff; color: #000000; font-family: 'Plus Jakarta Sans', Arial, sans-serif; padding: 35px 30px; margin: 0 auto; box-sizing: border-box; border-radius: 4px; box-shadow: 0 4px 15px rgba(0,0,0,0.08);">
+            <div>
+                <table style="width: 100%; border-bottom: 1px solid #f1f5f9; padding-bottom: 12px; margin-bottom: 18px;">
+                    <tr>
+                        <td style="vertical-align: top;">
+                            <h1 style="font-size: 23px; font-weight: 800; color: #1a1f36; margin: 0; letter-spacing: -0.3px;">${escapeHtmlAttr(bizName)}</h1>
+                            <p style="font-size: 12px; color: #64748b; margin: 3px 0 0 0;">Wholesale Garment Manufacturer & Distributor</p>
+                        </td>
+                        <td style="vertical-align: top; text-align: right;">
+                            <h2 style="font-size: 19px; color: #a0aec0; margin: 0; letter-spacing: 1px; font-weight: 700;">INVOICE</h2>
+                            <p style="font-size: 14px; font-weight: 800; color: #1a1f36; margin: 2px 0 0 0;">#${escapeHtmlAttr(bill.invoiceNum)}</p>
+                            ${bill.vatBillNo ? `<p style="font-size: 12px; font-weight: 700; color: #7c3aed; margin: 2px 0 0 0;">VAT Bill No. ${escapeHtmlAttr(bill.vatBillNo)}</p>` : ''}
+                            <p style="font-size: 12px; color: #4a5280; margin: 2px 0 0 0;">${escapeHtmlAttr(bill.date)}</p>
+                            <p style="font-size: 11px; color: #64748b; margin: 1px 0 0 0;">${escapeHtmlAttr(bill.dateBS || '')}</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <div style="background: #f7f9ff; padding: 12px 14px; border-left: 4px solid #8b5cf6; margin-bottom: 20px; border-radius: 4px; display:flex; justify-content:space-between; align-items:flex-start;">
+                    <div>
+                        <p style="font-size: 10px; font-weight: 700; color: #8892b0; margin: 0 0 3px 0; text-transform: uppercase;">BILL TO:</p>
+                        <p style="font-size: 15px; font-weight: 800; color: #1a1f36; margin: 0;">${escapeHtmlAttr(bill.customer)}</p>
+                        ${bill.address ? `<p style="font-size: 12px; color: #4a5280; margin: 2px 0 0 0;">${escapeHtmlAttr(bill.address)}</p>` : ''}
+                        ${bill.phone ? `<p style="font-size: 12px; color: #4a5280; margin: 2px 0 0 0;">📞 ${escapeHtmlAttr(bill.phone)}</p>` : ''}
+                    </div>
+                    ${(bill.transportName || bill.biltiNo) ? `
+                    <div style="text-align:right;">
+                        ${bill.transportName ? `<p style="font-size: 11.5px; font-weight: 700; color: #059669; margin: 0;">🚚 ${escapeHtmlAttr(bill.transportName)}</p>` : ''}
+                        ${bill.biltiNo ? `<p style="font-size: 11px; font-weight: 600; color: #4a5280; margin: 3px 0 0 0;">🎫 Bilti/LR: ${escapeHtmlAttr(bill.biltiNo)}</p>` : ''}
+                    </div>` : ''}
+                </div>
+
+                <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px; table-layout: fixed;">
+                    <thead><tr style="background: #8b5cf6; color: #ffffff;">
+                        <th style="padding: 8px 6px; font-size: 12px; font-weight: 700; text-align: left; width: 44%;">Description</th>
+                        <th style="padding: 8px 4px; font-size: 12px; font-weight: 700; text-align: center; width: 10%;">Code</th>
+                        <th style="padding: 8px 4px; font-size: 12px; font-weight: 700; text-align: right; width: 13%;">Qty</th>
+                        <th style="padding: 8px 4px; font-size: 12px; font-weight: 700; text-align: right; width: 14%;">Rate</th>
+                        <th style="padding: 8px 6px; font-size: 12px; font-weight: 700; text-align: right; width: 19%;">Total (NRS)</th>
+                    </tr></thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+
+                <table style="width: 100%; border-collapse: collapse; margin-top: 6px;">
+                    <tr>
+                        <td style="width: 44%; vertical-align: top; padding-right: 14px;">
+                            ${(bill.billNotes && bill.billNotes.length > 0) ? `
+                            <div style="padding: 10px 12px; background: #f8fafc; border-left: 3px solid #8b5cf6; border-radius: 4px;">
+                                <p style="margin: 0 0 4px 0; font-size: 10px; font-weight: 700; color: #8892b0; text-transform: uppercase;">REMARKS / NOTES:</p>
+                                ${bill.billNotes.map(n => `<p style="margin: 2px 0; font-size: 11.5px; color: #4a5280; font-family: monospace;">${escapeHtmlAttr(n.date ? n.date + ' ' : '')}${escapeHtmlAttr(n.text)}</p>`).join('')}
+                            </div>` : ''}
+                        </td>
+                        <td style="width: 56%; vertical-align: top;">
+                            <table style="width: 100%; border-collapse: collapse; font-size: 12.5px;">
+                                <tr>
+                                    <td style="padding: 4px 0; color: #4a5280;">Items Subtotal:</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #1a1f36;">NRS ${Math.round(computedItemsSub).toLocaleString('en-IN')}</td>
+                                </tr>
+                                ${parseFloat(bill.transport) > 0 ? `
+                                <tr>
+                                    <td style="padding: 4px 0; color: #4a5280;">Transport (+):</td>
+                                    <td style="padding: 4px 0; text-align: right; color: #1a1f36;">NRS ${parseInt(bill.transport || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>` : ''}
+                                ${parseFloat(bill.discount) > 0 ? `
+                                <tr>
+                                    <td style="padding: 4px 0; color: #dc2626;">Discount (-):</td>
+                                    <td style="padding: 4px 0; text-align: right; color: #dc2626;">NRS ${parseInt(bill.discount || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>` : ''}
+                                <tr style="background: #f8fafc; font-weight: 700;">
+                                    <td style="padding: 6px 4px; color: #1a1f36;">Today's Bill:</td>
+                                    <td style="padding: 6px 4px; text-align: right; color: #1a1f36;">NRS ${parseInt(bill.billAmount || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 4px 0; color: #4a5280;">Purano Baki (+):</td>
+                                    <td style="padding: 4px 0; text-align: right; color: #4a5280;">NRS ${parseInt(bill.prevBalance || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                                ${parseFloat(bill.totalPoka) > 0 ? `
+                                <tr>
+                                    <td style="padding: 4px 0; font-weight: 700; color: #4a5280;">📦 Total Poka:</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 800; color: #dc2626;">${escapeHtmlAttr(bill.totalPoka)}</td>
+                                </tr>` : ''}
+                                <tr style="background: #f5f3ff; color: #8b5cf6; font-weight: 700;">
+                                    <td style="padding: 6px 4px;">Jamma Total:</td>
+                                    <td style="padding: 6px 4px; text-align: right;">NRS ${parseInt(bill.grandTotal || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                                <tr style="color: #059669;">
+                                    <td style="padding: 4px 0; font-weight: 600;">Nagad Paid (-):</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 700;">NRS ${parseInt(bill.paid || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                                <tr style="background: #fee2e2; color: #dc2626; font-size: 14px; font-weight: 800;">
+                                    <td style="padding: 7px 4px;">Remaining Baki:</td>
+                                    <td style="padding: 7px 4px; text-align: right;">NRS ${parseInt(bill.remaining || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+            <table style="width: 100%; margin-top: 35px; border-collapse: collapse;">
+                <tr>
+                    <td style="width: 50%; vertical-align: bottom;">
+                        <div style="width: 170px; text-align: left;">
+                            <div style="border-top: 1px dashed #cbd5e1; padding-top: 6px; font-size: 10.5px; color: #94a3b8; text-transform: uppercase;">Customer Signature</div>
+                        </div>
+                    </td>
+                    <td style="width: 50%; vertical-align: bottom; text-align: right;">
+                        <div style="width: 210px; margin-left: auto; text-align: center;">
+                            <img id="bill-sig-img" src="${sigSrc}" style="width: 190px; height: 60px; object-fit: contain; display: ${sigDisplay}; margin-bottom: 2px;" />
+                            <button id="sign-btn" onclick="openSignaturePad()" style="width: 100%; padding: 8px 0; border: 1.5px dashed #cbd5e1; background: #f8fafc; border-radius: 6px; cursor: pointer; margin-bottom: 4px; color: #64748b; font-weight: 700; font-size: 11px; font-family: inherit;">${signBtnLabel}</button>
+                            <div style="border-top: 1px solid #cbd5e1; padding-top: 4px; font-size: 10.5px; color: #64748b; text-transform: uppercase;">Authorized Signature & Stamp</div>
+                        </div>
+                    </td>
+                </tr>
+            </table>
+        </div>
+    </div>`;
+    document.getElementById('preview-body').innerHTML = htmlString;
+    document.getElementById('preview-modal').classList.add('open');
+};
+
+function v47SetPreviewFooterMode(readOnly) {
+    const footer = document.querySelector('#preview-modal .modal-footer');
+    if (!footer) return;
+    if (!v47NormalPreviewFooterHTML) v47NormalPreviewFooterHTML = footer.innerHTML;
+
+    const autoSigLabel = v47AutoSigEnabled ? '✍️ Auto-Sign: ON' : '✍️ Auto-Sign: OFF';
+
+    if (readOnly) {
+        footer.innerHTML = `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-ghost btn-sm" id="v47-autosig-btn" onclick="v47ToggleAutoSig()">${autoSigLabel}</button>
+                <button class="btn btn-ghost btn-sm" onclick="clearSignature()">🧹 Hide Sig</button>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-ghost" onclick="closeModal('preview-modal')">Close</button>
+                <button class="btn btn-green" onclick="v47ExportReadOnlyBill('share')">📤 Share WA</button>
+                <button class="btn btn-ghost" onclick="v47ExportReadOnlyBill('pdf')">📄 PDF</button>
+                <button class="btn btn-primary" onclick="v47ExportReadOnlyBill('png')">🖼️ Save PNG</button>
+            </div>
+        `;
+    } else {
+        footer.innerHTML = `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-ghost btn-sm" id="v47-autosig-btn" onclick="v47ToggleAutoSig()">${autoSigLabel}</button>
+                <button class="btn btn-ghost btn-sm" onclick="clearSignature()">🧹 Hide Sig</button>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-ghost" onclick="closeModal('preview-modal')">Cancel</button>
+                <button class="btn btn-green" onclick="confirmAndShareNative()" id="share-btn-text">📤 Save & Share WA</button>
+                <button class="btn btn-ghost" onclick="confirmAndDownloadPDF()" id="pdf-dl-btn-text">📄 Save & PDF</button>
+                <button class="btn btn-primary" onclick="confirmAndDownload()" id="confirm-btn-text">💾 Confirm & PNG</button>
+            </div>
+        `;
+    }
+}
+
+const _v46PreviewBill = previewBill;
+previewBill = function() {
+    v47PreviewReadOnlyBill = null;
+    v47SetPreviewFooterMode(false);
+    _v46PreviewBill();
+};
+
+function v47PreviewExistingBill(key) {
+    const bill = allBills.find(b => b.key === key);
+    if (!bill) return;
+    v47PreviewReadOnlyBill = bill;
+    closeModal('bill-modal');
+    v47SetPreviewFooterMode(true);
+    generatePreviewHTML(bill);
+}
+
+function v47ExportReadOnlyBill(mode) {
+    if (!v47PreviewReadOnlyBill || isExporting) return;
+    isExporting = true;
+    const b = v47PreviewReadOnlyBill;
+    const targetElement = document.getElementById('actual-bill-to-render');
+    const signBtnNode = targetElement ? targetElement.querySelector('#sign-btn') : null;
+    const prevDisplay = signBtnNode ? signBtnNode.style.display : '';
+    if (signBtnNode) signBtnNode.style.display = 'none';
+
+    const safeCust = (b.customer || 'Invoice').replace(/[^a-zA-Z0-9]/g, '_');
+    const done = () => {
+        if (signBtnNode) signBtnNode.style.display = prevDisplay;
+        isExporting = false;
+    };
+
+    if (mode === 'png') {
+        downloadElementAsImage(targetElement, `Invoice-${b.invoiceNum}-${safeCust}.png`, done);
+    } else if (mode === 'pdf') {
+        downloadElementAsPDF(targetElement, `Invoice-${b.invoiceNum}-${safeCust}.pdf`, done);
+    } else if (mode === 'share') {
+        const caption = `🏪 Rabi Kapada Pasal\n📄 Invoice #${b.invoiceNum}\n👤 ${b.customer}\n🧾 Bill: NRS ${parseInt(b.billAmount || 0, 10).toLocaleString('en-IN')}\n🔴 Baki: NRS ${parseInt(b.remaining || 0, 10).toLocaleString('en-IN')}`;
+        shareElementAsImageNative(targetElement, `Invoice-${b.invoiceNum}-${safeCust}.png`, caption, done);
+    }
+}
+
+// Override commitPendingBillToDatabase to enforce safe Invoice # + Firebase transaction
+const _v46CommitBill = commitPendingBillToDatabase;
+commitPendingBillToDatabase = function() {
+    if (!pendingBill) return;
+    if (!editBillKey) {
+        const safeInv = v47GetSafeNextInvoiceNumber();
+        pendingBill.invoiceNum = safeInv;
+        cloudNextInvoice = safeInv;
+    }
+    _v46CommitBill();
+    if (!editBillKey && fbReady && db) {
+        const nextVal = cloudNextInvoice;
+        try {
+            db.ref('nwh/nextInvoiceNumber').transaction(cur => {
+                const curNum = parseInt(cur, 10) || 1001;
+                return Math.max(curNum, nextVal);
+            });
+        } catch (e) {}
+    }
+    v47ScheduleSnapshotSave();
+};
+
+// ============================================================
+// 5. FAST PAGINATION (HISTORY) + DUE-ONLY / SORT (LEDGER)
+// ============================================================
+filterHistory = function() {
+    v47HistoryLimit = 50;
+    renderHistory();
+};
+
+renderHistory = function() {
+    const c = document.getElementById('history-container');
+    if (!c) return;
+    if (!allBills || !allBills.length) { c.innerHTML = `<div class="empty-state">No bills yet</div>`; return; }
+
+    const q = (document.getElementById('history-search')?.value || '').trim().toLowerCase();
+    const reversed = allBills.slice().reverse();
+    const filtered = q
+        ? reversed.filter(b =>
+            String(b.invoiceNum || '').toLowerCase().includes(q) ||
+            String(b.customer || '').toLowerCase().includes(q) ||
+            String(b.transportName || '').toLowerCase().includes(q) ||
+            String(b.vatBillNo || '').toLowerCase().includes(q) ||
+            String(b.date || '').toLowerCase().includes(q)
+        )
+        : reversed;
+
+    if (!filtered.length) {
+        c.innerHTML = `<div class="empty-state">No matching bills</div>`;
+        return;
+    }
+
+    const slice = filtered.slice(0, v47HistoryLimit);
+    const frag = document.createDocumentFragment();
+    const table = document.createElement('table');
+    table.className = 'h-table';
+    table.innerHTML = `<thead><tr><th>#</th><th>Customer</th><th>Bill</th><th>Paid</th><th>Baki</th></tr></thead>`;
+    const tbody = document.createElement('tbody');
+
+    slice.forEach(b => {
+        const baki = parseInt(b.remaining, 10) || 0;
+        const tr = document.createElement('tr');
+        tr.onclick = () => showBillDetail(b.key);
+        tr.innerHTML = `
+            <td><span style="font-weight:700;color:var(--accent)">#${escapeHtmlAttr(b.invoiceNum)}</span><br><span style="font-size:10px">${escapeHtmlAttr(b.date)}</span></td>
+            <td><strong>${escapeHtmlAttr(b.customer)}</strong>${b.transportName ? `<br><span style="font-size:10px;color:var(--text3);">🚚 ${escapeHtmlAttr(b.transportName)}</span>` : ''}</td>
+            <td>NRS ${parseInt(b.billAmount || 0, 10).toLocaleString('en-IN')}</td>
+            <td style="color:var(--green)">${parseInt(b.paid || 0, 10).toLocaleString('en-IN')}</td>
+            <td><span class="badge ${baki > 0 ? 'b-red' : 'b-green'}">${baki.toLocaleString('en-IN')}</span></td>
+        `;
+        tbody.appendChild(tr);
+    });
+
+    table.appendChild(tbody);
+    frag.appendChild(table);
+
+    if (filtered.length > v47HistoryLimit) {
+        const moreWrap = document.createElement('div');
+        moreWrap.style.cssText = 'padding:12px;text-align:center;';
+        const btn = document.createElement('button');
+        btn.className = 'btn btn-ghost btn-sm';
+        btn.innerText = `⬇️ Load More (${filtered.length - v47HistoryLimit} remaining)`;
+        btn.onclick = () => { v47HistoryLimit += 50; renderHistory(); };
+        moreWrap.appendChild(btn);
+        frag.appendChild(moreWrap);
+    }
+
+    c.innerHTML = '';
+    c.appendChild(frag);
+};
+
+filterLedger = function() {
+    v47LedgerLimit = 50;
+    renderLedger();
+};
+
+function v47SetLedgerDueFilter(dueOnly) {
+    v47LedgerDueOnly = dueOnly;
+    v47LedgerLimit = 50;
+    v47UpdateLedgerControlsUI();
+    renderLedger();
+}
+
+function v47ToggleLedgerSort() {
+    v47LedgerSort = v47LedgerSort === 'baki' ? 'name' : 'baki';
+    v47LedgerLimit = 50;
+    v47UpdateLedgerControlsUI();
+    renderLedger();
+}
+
+function v47UpdateLedgerControlsUI() {
+    const dueBtn = document.getElementById('v47-led-due');
+    const allBtn = document.getElementById('v47-led-all');
+    const sortBtn = document.getElementById('v47-led-sort');
+    if (dueBtn && allBtn) {
+        dueBtn.className = v47LedgerDueOnly ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm';
+        allBtn.className = !v47LedgerDueOnly ? 'btn btn-primary btn-sm' : 'btn btn-ghost btn-sm';
+    }
+    if (sortBtn) {
+        sortBtn.innerText = v47LedgerSort === 'baki' ? '↕️ Highest Baki' : '↕️ A–Z';
+    }
+}
+
+renderLedger = function(resetLimit = false) {
+    if (resetLimit) v47LedgerLimit = 50;
+    const c = document.getElementById('ledger-container');
+    if (!c) return;
+
+    const allCustNames = new Set(Object.keys(cloudCustomers || {}));
+    if (Array.isArray(allBills)) {
+        allBills.forEach(b => { if (b && b.customer) allCustNames.add(b.customer); });
+    }
+    if (!allCustNames.size) { c.innerHTML = `<div class="empty-state">No customers yet</div>`; return; }
+
+    let totalMarketBaki = 0;
+    const records = [];
+    allCustNames.forEach(name => {
+        const cu = cloudCustomers[name] || {};
+        const baki = getCustomerTrueBalance(name);
+        if (baki > 0) totalMarketBaki += baki;
+        records.push({ name, phone: cu.phone || '', baki });
+    });
+
+    const totalBadge = document.getElementById('ledger-total-badge');
+    if (totalBadge) {
+        totalBadge.innerText = `Total Due: NRS ${Math.round(totalMarketBaki).toLocaleString('en-IN')}`;
+    }
+
+    const q = (document.getElementById('ledger-search')?.value || '').trim().toLowerCase();
+    let visible = records;
+    if (q) {
+        // When actively searching, search across ALL customers even if Due Only is on
+        visible = records.filter(r => r.name.toLowerCase().includes(q) || r.phone.toLowerCase().includes(q));
+    } else if (v47LedgerDueOnly) {
+        visible = records.filter(r => r.baki > 0);
+    }
+
+    if (v47LedgerSort === 'baki') {
+        visible.sort((a, b) => (b.baki - a.baki) || a.name.localeCompare(b.name));
+    } else {
+        visible.sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    if (!visible.length) {
+        c.innerHTML = `<div class="empty-state">${v47LedgerDueOnly && !q ? '🎉 No pending dues! Tap "All" to view cleared customers.' : 'No matching customers'}</div>`;
+        return;
+    }
+
+    const slice = visible.slice(0, v47LedgerLimit);
+    const frag = document.createDocumentFragment();
+
+    slice.forEach(r => {
+        const div = document.createElement('div');
+        div.className = 'ledger-card';
+        div.onclick = () => showCustDetail(r.name);
+        div.innerHTML = `<div style="flex:1; pointer-events:none;"><div class="lc-name">${escapeHtmlAttr(r.name)}</div><div class="lc-phone" style="margin-top:2px;">${escapeHtmlAttr(r.phone || '—')}</div></div><div style="text-align:right; pointer-events:none;"><div class="lc-baki ${r.baki > 0 ? 'due' : 'ok'}">NRS ${Math.round(r.baki).toLocaleString('en-IN')}</div><span class="badge ${r.baki > 0 ? 'b-red' : 'b-green'}">${r.baki > 0 ? 'Due' : 'Cleared'}</span></div>`;
+        frag.appendChild(div);
+    });
+
+    if (visible.length > v47LedgerLimit) {
+        const moreWrap = document.createElement('div');
+        moreWrap.style.cssText = 'padding:10px;text-align:center;';
+        const btn = document.createElement('button');
+        btn.className = 'btn btn-ghost btn-sm';
+        btn.innerText = `⬇️ Load More (${visible.length - v47LedgerLimit} remaining)`;
+        btn.onclick = () => { v47LedgerLimit += 50; renderLedger(); };
+        moreWrap.appendChild(btn);
+        frag.appendChild(moreWrap);
+    }
+
+    c.innerHTML = '';
+    c.appendChild(frag);
+};
+
+// ============================================================
+// 6. ENHANCED BILL DETAIL & CUSTOMER DETAIL (NEW BILL / EDIT / MERGE)
+// ============================================================
+const _v46ShowBillDetail = showBillDetail;
+showBillDetail = function(key) {
+    _v46ShowBillDetail(key);
+    const body = document.getElementById('modal-body');
+    if (!body || document.getElementById('v47-view-png-btn')) return;
+    const btn = document.createElement('button');
+    btn.id = 'v47-view-png-btn';
+    btn.className = 'btn btn-primary';
+    btn.style.cssText = 'width:100%;justify-content:center;margin-top:10px;';
+    btn.innerText = '🖼️ View / PNG / PDF / Share Bill';
+    btn.onclick = () => v47PreviewExistingBill(key);
+    body.appendChild(btn);
+};
+
+const _v46ShowCustDetail = showCustDetail;
+showCustDetail = function(name) {
+    _v46ShowCustDetail(name);
+    const body = document.getElementById('modal-body');
+    if (!body || document.getElementById('v47-cust-actions')) return;
+
+    const bar = document.createElement('div');
+    bar.id = 'v47-cust-actions';
+    bar.style.cssText = 'display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;';
+    bar.innerHTML = `
+        <button class="btn btn-primary btn-sm" style="flex:1.2;" onclick="v47StartNewBillForCustomer('${escapeJsStr(name)}')">🧾 New Bill</button>
+        <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="v47OpenEditCustomer('${escapeJsStr(name)}')">✏️ Edit Info</button>
+        <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="v47OpenMergeCustomer('${escapeJsStr(name)}')">🔗 Merge</button>
+    `;
+    const firstBtn = body.querySelector('button');
+    if (firstBtn) body.insertBefore(bar, firstBtn);
+    else body.appendChild(bar);
+};
+
+function v47StartNewBillForCustomer(name) {
+    if (hasRealFormContent() && !confirm(`Start a fresh invoice for "${name}"? Any unsaved entries on the form will be cleared.`)) {
+        return;
+    }
+    resetFormInputsSilently();
+    document.getElementById('customer-name').value = name;
+    triggerCustomerAutoFill();
+    closeModal('bill-modal');
+    switchTab('invoice');
+    setTimeout(() => {
+        const firstDesc = document.querySelector('#invoice-items .item-desc');
+        if (firstDesc) firstDesc.focus();
+    }, 150);
+}
+
+function v47OpenEditCustomer(oldName) {
+    const cu = cloudCustomers[oldName] || {};
+    document.getElementById('v47-ec-old').value = oldName;
+    document.getElementById('v47-ec-name').value = oldName;
+    document.getElementById('v47-ec-phone').value = cu.phone || '';
+    document.getElementById('v47-ec-addr').value = cu.address || '';
+    closeModal('bill-modal');
+    document.getElementById('v47-edit-cust-modal').classList.add('open');
+}
+
+function v47SaveEditedCustomer() {
+    const oldName = document.getElementById('v47-ec-old').value;
+    const newName = sanitizeCustomerKey(document.getElementById('v47-ec-name').value);
+    const phone = document.getElementById('v47-ec-phone').value.trim();
+    const address = document.getElementById('v47-ec-addr').value.trim();
+
+    if (!newName) { alert('Customer name cannot be empty.'); return; }
+
+    if (newName !== oldName) {
+        const existingMatch = findMatchedCustomerKey(newName);
+        if (existingMatch && existingMatch !== oldName) {
+            alert(`"${existingMatch}" already exists! Use "🔗 Merge" instead to combine two duplicate accounts.`);
+            return;
+        }
+        cloudCustomers[newName] = { ...(cloudCustomers[oldName] || { balance: '0', openingBalance: '0' }), phone, address };
+        delete cloudCustomers[oldName];
+
+        allBills.forEach(b => {
+            if (b && b.customer === oldName) {
+                b.customer = newName;
+                if (phone) b.phone = phone;
+                if (address) b.address = address;
+                allBillsMap.set(b.key, b);
+                queueDatabaseWrite('nwh/bills/' + b.key + '/customer', 'set', newName);
+            }
+        });
+        allPokas.forEach(p => {
+            if (p && p.customer === oldName) {
+                p.customer = newName;
+                allPokasMap.set(p.key, p);
+                queueDatabaseWrite('nwh/pokas/' + p.key + '/customer', 'set', newName);
+            }
+        });
+
+        queueDatabaseWrite('nwh/customers/' + newName, 'set', cloudCustomers[newName]);
+        queueDatabaseWrite('nwh/customers/' + oldName, 'remove', null);
+        recalculateCustomerLedger(newName);
+    } else {
+        if (!cloudCustomers[oldName]) cloudCustomers[oldName] = { balance: '0', openingBalance: '0' };
+        cloudCustomers[oldName].phone = phone;
+        cloudCustomers[oldName].address = address;
+        queueDatabaseWrite('nwh/customers/' + oldName, 'set', cloudCustomers[oldName]);
+    }
+
+    closeModal('v47-edit-cust-modal');
+    scheduleRender();
+    schedulePokaRender();
+    alert(`✅ Updated ${newName}`);
+}
+
+function v47OpenMergeCustomer(sourceName) {
+    const srcBills = getCustomerBillsChronological(sourceName);
+    document.getElementById('v47-merge-source').value = sourceName;
+    document.getElementById('v47-merge-info').innerHTML = `Moving <strong>${srcBills.length} bill(s)</strong> from <strong>${escapeHtmlAttr(sourceName)}</strong> into:`;
+
+    const sel = document.getElementById('v47-merge-target');
+    const names = Array.from(new Set([
+        ...Object.keys(cloudCustomers || {}),
+        ...allBills.map(b => b && b.customer).filter(Boolean)
+    ])).filter(n => n !== sourceName).sort();
+
+    sel.innerHTML = '<option value="">-- Select Target Customer --</option>' +
+        names.map(n => `<option value="${escapeHtmlAttr(n)}">${escapeHtmlAttr(n)}</option>`).join('');
+
+    closeModal('bill-modal');
+    document.getElementById('v47-merge-modal').classList.add('open');
+}
+
+function v47ConfirmMergeCustomer() {
+    const sourceName = document.getElementById('v47-merge-source').value;
+    const targetName = document.getElementById('v47-merge-target').value;
+    if (!sourceName || !targetName || sourceName === targetName) {
+        alert('Select a target customer to merge into.');
+        return;
+    }
+
+    const srcBills = getCustomerBillsChronological(sourceName);
+    const tgtBills = getCustomerBillsChronological(targetName);
+    if (!confirm(`Merge "${sourceName}" (${srcBills.length} bills) into "${targetName}"?\n\n"${sourceName}" will be deleted and all bills + balances will combine under "${targetName}".`)) {
+        return;
+    }
+
+    const srcCu = cloudCustomers[sourceName] || {};
+    const tgtCu = cloudCustomers[targetName] || { balance: '0', openingBalance: '0' };
+
+    const combinedOpen = getCustomerOpeningBalance(targetName, tgtBills) + getCustomerOpeningBalance(sourceName, srcBills);
+    tgtCu.openingBalance = String(Math.round(combinedOpen));
+    if (!tgtCu.phone && srcCu.phone) tgtCu.phone = srcCu.phone;
+    if (!tgtCu.address && srcCu.address) tgtCu.address = srcCu.address;
+    if (srcCu.customRates) {
+        tgtCu.customRates = { ...srcCu.customRates, ...(tgtCu.customRates || {}) };
+    }
+    cloudCustomers[targetName] = tgtCu;
+    delete cloudCustomers[sourceName];
+
+    srcBills.forEach(b => {
+        b.customer = targetName;
+        allBillsMap.set(b.key, b);
+        queueDatabaseWrite('nwh/bills/' + b.key + '/customer', 'set', targetName);
+    });
+    allPokas.forEach(p => {
+        if (p && p.customer === sourceName) {
+            p.customer = targetName;
+            allPokasMap.set(p.key, p);
+            queueDatabaseWrite('nwh/pokas/' + p.key + '/customer', 'set', targetName);
+        }
+    });
+
+    queueDatabaseWrite('nwh/customers/' + targetName, 'set', tgtCu);
+    queueDatabaseWrite('nwh/customers/' + sourceName, 'remove', null);
+
+    forceRenderAll();
+    const finalBal = recalculateCustomerLedger(targetName);
+    scheduleRender();
+    schedulePokaRender();
+
+    closeModal('v47-merge-modal');
+    alert(`✅ Merged into ${targetName}!\nCombined Baki: NRS ${finalBal.toLocaleString('en-IN')}`);
+}
+
+// ============================================================
+// 7. KEYBOARD ENTER / NEXT FLOW IN INVOICE ITEMS TABLE
+// ============================================================
+function v47InitKeyboardFlow() {
+    const tbody = document.getElementById('invoice-items');
+    if (!tbody || tbody.dataset.v47KeyBound === '1') return;
+    tbody.dataset.v47KeyBound = '1';
+
+    tbody.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        const el = e.target;
+        const row = el.closest('tr');
+        if (!row) return;
+
+        if (el.classList.contains('item-desc')) {
+            e.preventDefault();
+            row.querySelector('.qty')?.focus();
+        } else if (el.classList.contains('qty')) {
+            e.preventDefault();
+            row.querySelector('.rate')?.focus();
+        } else if (el.classList.contains('rate')) {
+            e.preventDefault();
+            let nextRow = row.nextElementSibling;
+            if (!nextRow) {
+                addRow();
+                nextRow = tbody.lastElementChild;
+            }
+            nextRow?.querySelector('.item-desc')?.focus();
+        }
+    });
+}
+
+const _v46AddRow = addRow;
+addRow = function(desc = '', qty = '', rate = '', code = '') {
+    _v46AddRow(desc, qty, rate, code);
+    const lastRow = document.getElementById('invoice-items')?.lastElementChild;
+    if (lastRow) {
+        lastRow.querySelectorAll('.item-desc, .qty, .rate').forEach(inp => inp.setAttribute('enterkeyhint', 'next'));
+    }
+};
+
+// ============================================================
+// 8. FULL JSON BACKUP / RESTORE + CSV EXPORTS
+// ============================================================
+function v47OpenBackupModal() {
+    const statsEl = document.getElementById('v47-backup-stats');
+    if (statsEl) {
+        statsEl.innerText = `${allBills.length} Bills • ${Object.keys(cloudCustomers || {}).length} Customers • ${getNormalizedCatalog().length} Catalog Items • ${allPokas.length} Pokas`;
+    }
+    document.getElementById('v47-backup-modal').classList.add('open');
+}
+
+function v47ExportJSONBackup() {
+    const data = {
+        app: 'Rabi Kapada Pasal Cloud Billing',
+        version: '47.0',
+        exportedAt: new Date().toISOString(),
+        nextInvoiceNumber: cloudNextInvoice,
+        customers: cloudCustomers || {},
+        bills: Object.fromEntries(Array.from(allBillsMap.entries()).map(([k, v]) => {
+            const copy = { ...v };
+            delete copy.key;
+            return [k, copy];
+        })),
+        pokas: Object.fromEntries(Array.from(allPokasMap.entries()).map(([k, v]) => {
+            const copy = { ...v };
+            delete copy.key;
+            return [k, copy];
+        })),
+        inventory: inventoryList || []
+    };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    triggerBlobDownload(blob, `RabiKapada_Backup_${todayStr}.json`);
+}
+
+function v47HandleJSONRestore(event) {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+        event.target.value = '';
+        try {
+            const data = JSON.parse(e.target.result);
+            if (!data || (typeof data.bills !== 'object' && typeof data.customers !== 'object')) {
+                alert('⚠️ Invalid backup file.');
+                return;
+            }
+            const billCount = data.bills ? Object.keys(data.bills).length : 0;
+            const custCount = data.customers ? Object.keys(data.customers).length : 0;
+            const invCount = Array.isArray(data.inventory) ? data.inventory.length : 0;
+
+            if (!confirm(`Restore backup from "${file.name}"?\n\n• Bills: ${billCount}\n• Customers: ${custCount}\n• Catalog Items: ${invCount}\n\nThis will overwrite current cloud records with this backup.`)) {
+                return;
+            }
+
+            if (data.customers) {
+                cloudCustomers = data.customers;
+                queueDatabaseWrite('nwh/customers', 'set', cloudCustomers);
+            }
+            if (data.bills) {
+                allBillsMap.clear();
+                Object.entries(data.bills).forEach(([k, b]) => allBillsMap.set(k, { key: k, ...b }));
+                queueDatabaseWrite('nwh/bills', 'set', data.bills);
+            }
+            if (data.pokas) {
+                allPokasMap.clear();
+                Object.entries(data.pokas).forEach(([k, p]) => allPokasMap.set(k, { key: k, ...p }));
+                queueDatabaseWrite('nwh/pokas', 'set', data.pokas);
+            }
+            if (Array.isArray(data.inventory)) {
+                inventoryList = data.inventory;
+                inventoryLoadedFromCloud = true;
+                safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+                renderInventory();
+                renderInventoryCatalog();
+                buildCategoryFilters();
+                queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
+            }
+            if (data.nextInvoiceNumber) {
+                cloudNextInvoice = parseInt(data.nextInvoiceNumber, 10) || 1001;
+                safeSetLocal('nwh_next_inv', String(cloudNextInvoice));
+                queueDatabaseWrite('nwh/nextInvoiceNumber', 'set', cloudNextInvoice);
+            }
+
+            forceRenderAll();
+            forceRenderPokas();
+            closeModal('v47-backup-modal');
+            alert('✅ Backup restored and queued for cloud sync!');
+        } catch (err) {
+            alert('⚠️ Could not parse backup file: ' + err.message);
+        }
+    };
+    reader.readAsText(file);
+}
+
+function v47CsvCell(val) {
+    const s = String(val === undefined || val === null ? '' : val);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function v47ExportBillsCSV() {
+    const header = ['Invoice #', 'Date (AD)', 'Date (BS)', 'VAT Bill #', 'Customer', 'Phone', 'Transport', 'Bilti #', 'Total Poka', 'Items', 'Bill Amount', 'Purano Baki', 'Grand Total', 'Paid', 'Remaining Baki'];
+    const rows = [header.map(v47CsvCell).join(',')];
+
+    allBills.forEach(b => {
+        const itemsTxt = (b.items || []).map(it => `${it.desc} (${it.qty}x${it.rate})`).join(' | ');
+        rows.push([
+            b.invoiceNum, b.date, b.dateBS || '', b.vatBillNo || '', b.customer,
+            b.phone || '', b.transportName || '', b.biltiNo || '', b.totalPoka || 0,
+            itemsTxt, b.billAmount || 0, b.prevBalance || 0, b.grandTotal || 0,
+            b.paid || 0, b.remaining || 0
+        ].map(v47CsvCell).join(','));
+    });
+
+    const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    triggerBlobDownload(blob, `RabiKapada_Bills_${todayStr}.csv`);
+}
+
+function v47ExportLedgerCSV() {
+    const header = ['Customer', 'Phone', 'Address', 'Opening Baki', 'Total Billed', 'Total Paid', 'Closing Baki', 'Status'];
+    const rows = [header.map(v47CsvCell).join(',')];
+
+    const names = Array.from(new Set([
+        ...Object.keys(cloudCustomers || {}),
+        ...allBills.map(b => b && b.customer).filter(Boolean)
+    ])).sort();
+
+    names.forEach(name => {
+        const cu = cloudCustomers[name] || {};
+        const custBills = getCustomerBillsChronological(name);
+        const openBal = getCustomerOpeningBalance(name, custBills);
+        const billed = custBills.reduce((s, b) => s + (parseFloat(b.billAmount) || 0), 0);
+        const paid = custBills.reduce((s, b) => s + (parseFloat(b.paid) || 0), 0);
+        const closing = getCustomerTrueBalance(name);
+        rows.push([
+            name, cu.phone || '', cu.address || '', Math.round(openBal),
+            Math.round(billed), Math.round(paid), Math.round(closing),
+            closing > 0 ? 'Due' : 'Cleared'
+        ].map(v47CsvCell).join(','));
+    });
+
+    const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    triggerBlobDownload(blob, `RabiKapada_Ledger_${todayStr}.csv`);
+}
+
+// ============================================================
+// 9. INJECT V47 UI & MODALS + HOOK STARTUP
+// ============================================================
+function v47InjectUI() {
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing System v47.0';
+
+    // Top-bar Backup/Export icon
+    const navActions = document.querySelector('.nav-actions');
+    if (navActions && !document.getElementById('v47-backup-btn')) {
+        const bBtn = document.createElement('button');
+        bBtn.id = 'v47-backup-btn';
+        bBtn.className = 'btn-icon';
+        bBtn.title = 'Backup & CSV Export';
+        bBtn.innerText = '💾';
+        bBtn.onclick = v47OpenBackupModal;
+        navActions.insertBefore(bBtn, document.getElementById('dark-btn') || null);
+    }
+
+    // Ledger Due-Only / All + Sort controls
+    const ledgerBody = document.querySelector('#panel-ledger .card-body');
+    if (ledgerBody && !document.getElementById('v47-ledger-controls')) {
+        const ctrl = document.createElement('div');
+        ctrl.id = 'v47-ledger-controls';
+        ctrl.className = 'no-print';
+        ctrl.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap;';
+        ctrl.innerHTML = `
+            <div style="display:flex;gap:6px;">
+                <button id="v47-led-due" class="btn btn-primary btn-sm" onclick="v47SetLedgerDueFilter(true)">🔴 Due Only</button>
+                <button id="v47-led-all" class="btn btn-ghost btn-sm" onclick="v47SetLedgerDueFilter(false)">👥 All</button>
+            </div>
+            <button id="v47-led-sort" class="btn btn-ghost btn-sm" onclick="v47ToggleLedgerSort()">↕️ Highest Baki</button>
+        `;
+        ledgerBody.prepend(ctrl);
+        v47UpdateLedgerControlsUI();
+    }
+
+    // Inject Modals (Backup, Failed Sync, Edit Customer, Merge Customer)
+    if (!document.getElementById('v47-backup-modal')) {
+        const modalsHtml = `
+        <div class="modal-overlay" id="v47-backup-modal" style="z-index:450;">
+          <div class="modal" style="max-width:420px;">
+            <div class="modal-header">
+              <div class="modal-title">💾 Backup, Restore & CSV Export</div>
+              <button class="close-btn" onclick="closeModal('v47-backup-modal')">✕</button>
+            </div>
+            <div class="modal-body">
+              <div id="v47-backup-stats" style="font-size:0.78rem;color:var(--text2);background:var(--surface2);padding:10px;border-radius:8px;margin-bottom:14px;text-align:center;"></div>
+              <div class="sec-div">Full Cloud Backup (JSON)</div>
+              <button class="btn btn-primary" style="width:100%;margin-bottom:8px;" onclick="v47ExportJSONBackup()">⬇️ Download Full Backup (.json)</button>
+              <input type="file" id="v47-restore-inp" accept=".json,application/json" style="display:none;" onchange="v47HandleJSONRestore(event)">
+              <button class="btn btn-ghost" style="width:100%;margin-bottom:14px;" onclick="document.getElementById('v47-restore-inp').click()">⬆️ Restore from Backup (.json)</button>
+              <div class="sec-div">Spreadsheet Exports (Excel / Sheets)</div>
+              <div style="display:flex;gap:8px;">
+                <button class="btn btn-green" style="flex:1;" onclick="v47ExportBillsCSV()">📊 Bills CSV</button>
+                <button class="btn btn-green" style="flex:1;" onclick="v47ExportLedgerCSV()">👥 Ledger CSV</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-overlay" id="v47-failed-modal" style="z-index:460;">
+          <div class="modal" style="max-width:440px;">
+            <div class="modal-header">
+              <div class="modal-title">⚠️ Failed Cloud Syncs</div>
+              <button class="close-btn" onclick="closeModal('v47-failed-modal')">✕</button>
+            </div>
+            <div class="modal-body" id="v47-failed-body"></div>
+            <div class="modal-footer" style="display:flex;gap:8px;justify-content:flex-end;">
+              <button class="btn btn-red btn-sm" onclick="v47ClearFailedWrites()">🗑️ Clear Log</button>
+              <button class="btn btn-primary btn-sm" onclick="v47RetryFailedWrites()">🔄 Retry All</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-overlay" id="v47-edit-cust-modal" style="z-index:460;">
+          <div class="modal" style="max-width:400px;">
+            <div class="modal-header">
+              <div class="modal-title">✏️ Edit Customer Info</div>
+              <button class="close-btn" onclick="closeModal('v47-edit-cust-modal')">✕</button>
+            </div>
+            <div class="modal-body">
+              <input type="hidden" id="v47-ec-old">
+              <div class="sec-div">Customer Name</div>
+              <input type="text" class="inp" id="v47-ec-name" style="margin-bottom:10px;">
+              <div class="sec-div">Phone Number</div>
+              <input type="text" class="inp" id="v47-ec-phone" style="margin-bottom:10px;">
+              <div class="sec-div">Address</div>
+              <input type="text" class="inp" id="v47-ec-addr" style="margin-bottom:14px;">
+              <button class="btn btn-primary" style="width:100%;" onclick="v47SaveEditedCustomer()">💾 Save Changes</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-overlay" id="v47-merge-modal" style="z-index:460;">
+          <div class="modal" style="max-width:420px;">
+            <div class="modal-header">
+              <div class="modal-title">🔗 Merge Duplicate Customer</div>
+              <button class="close-btn" onclick="closeModal('v47-merge-modal')">✕</button>
+            </div>
+            <div class="modal-body">
+              <input type="hidden" id="v47-merge-source">
+              <p id="v47-merge-info" style="font-size:0.84rem;color:var(--text2);margin-bottom:12px;"></p>
+              <select class="inp" id="v47-merge-target" style="margin-bottom:14px;"></select>
+              <button class="btn btn-red" style="width:100%;" onclick="v47ConfirmMergeCustomer()">🔗 Merge & Combine Baki</button>
+            </div>
+          </div>
+        </div>`;
+        document.body.insertAdjacentHTML('beforeend', modalsHtml);
+    }
+
+    v47InitKeyboardFlow();
+    document.querySelectorAll('#invoice-items .item-desc, #invoice-items .qty, #invoice-items .rate')
+        .forEach(inp => inp.setAttribute('enterkeyhint', 'next'));
+    updateSyncBadge();
+}
+
+const _v46Unlock = unlockAppSession;
+unlockAppSession = function() {
+    v47LoadSnapshotCache();
+    _v46Unlock();
+    setTimeout(updateSyncBadge, 200);
+};
+
+const _v46Onload = window.onload;
+window.onload = async function() {
+    if (typeof _v46Onload === 'function') await _v46Onload();
+    v47InjectUI();
+};
