@@ -1935,3 +1935,157 @@ v47InjectUI = function() {
         recBox.appendChild(discRow);
     }
 };
+
+// ============================================================
+// v47.5: PREVENT SILENT LEDGER JUMPS + LEGACY AUDIT + CUST BAR FIX
+// ============================================================
+
+function v47ComputeChainedBalance(custName, excludeBillKey = null) {
+    const bills = getCustomerBillsChronological(custName).filter(b => b && b.key !== excludeBillKey);
+    if (bills.length === 0) {
+        const cu = cloudCustomers[custName] || {};
+        return Math.round(parseFloat(cu.openingBalance !== undefined ? cu.openingBalance : cu.balance) || 0);
+    }
+    let running = getCustomerOpeningBalance(custName, bills);
+    bills.forEach(b => {
+        running = running + (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0);
+    });
+    return Math.round(running);
+}
+
+// Warn right inside Preview if old bill chain disagrees with Purano Baki on this invoice
+const _v474PreviewBill = previewBill;
+previewBill = function() {
+    _v474PreviewBill();
+    if (editBillKey || !pendingBill || !pendingBill.customer || pendingBill.customer === 'Walk-in Customer') return;
+
+    const custBills = getCustomerBillsChronological(pendingBill.customer);
+    if (custBills.length === 0) return;
+
+    const chainedBefore = v47ComputeChainedBalance(pendingBill.customer);
+    const printedPrev = Math.round(parseFloat(pendingBill.prevBalance) || 0);
+    const diff = chainedBefore - printedPrev;
+
+    if (Math.abs(diff) > 0) {
+        const previewBody = document.getElementById('preview-body');
+        if (previewBody) {
+            const warn = document.createElement('div');
+            warn.style.cssText = 'background:#fef3c7;border:1.5px solid #f59e0b;color:#92400e;padding:10px 12px;margin:8px 10px 0 10px;border-radius:8px;font-size:0.78rem;line-height:1.45;';
+            warn.innerHTML = `<strong>⚠️ Legacy Balance Gap Detected (NRS ${Math.abs(diff).toLocaleString('en-IN')})</strong><br>
+                Old bills chain to <strong>NRS ${chainedBefore.toLocaleString('en-IN')}</strong>, but this invoice uses Purano Baki <strong>NRS ${printedPrev.toLocaleString('en-IN')}</strong>.<br>
+                Saving will automatically lock the ledger to match this invoice (<strong>NRS ${parseInt(pendingBill.remaining || 0, 10).toLocaleString('en-IN')}</strong>). Cancel if you want to check their Statement first.`;
+            previewBody.prepend(warn);
+        }
+    }
+};
+
+// Reconcile any legacy gap BEFORE saving so Ledger always equals the printed PNG
+const _v474CommitBill = commitPendingBillToDatabase;
+commitPendingBillToDatabase = function() {
+    if (pendingBill && !editBillKey && pendingBill.customer && pendingBill.customer !== 'Walk-in Customer') {
+        const custName = pendingBill.customer;
+        const custBills = getCustomerBillsChronological(custName);
+        const latestDate = custBills.length > 0 ? (custBills[custBills.length - 1].date || '') : '';
+        const isLatestBill = !latestDate || String(pendingBill.date || '') >= String(latestDate);
+
+        if (custBills.length > 0 && isLatestBill) {
+            const chainedBefore = v47ComputeChainedBalance(custName);
+            const confirmedPrev = Math.round(parseFloat(pendingBill.prevBalance) || 0);
+            const diff = chainedBefore - confirmedPrev;
+
+            if (diff > 0) {
+                const oldestBill = custBills[0];
+                applyPaymentToSingleBill(
+                    oldestBill,
+                    diff,
+                    oldestBill.date || todayStr,
+                    'Adjustment',
+                    `Auto-reconciled legacy gap before #${pendingBill.invoiceNum}`
+                );
+            } else if (diff < 0) {
+                if (!cloudCustomers[custName]) cloudCustomers[custName] = {};
+                const curOpen = getCustomerOpeningBalance(custName, custBills);
+                const newOpen = Math.round(curOpen - diff);
+                cloudCustomers[custName].openingBalance = String(newOpen);
+                queueDatabaseWrite('nwh/customers/' + custName + '/openingBalance', 'set', String(newOpen));
+            }
+        }
+    }
+    _v474CommitBill();
+};
+
+// Scan all customers for hidden legacy discrepancies between last bill and chained math
+function v47RunLegacyBalanceAudit() {
+    const names = Array.from(new Set([
+        ...Object.keys(cloudCustomers || {}),
+        ...allBills.map(b => b && b.customer).filter(Boolean)
+    ])).sort();
+
+    const mismatches = [];
+    names.forEach(name => {
+        const bills = getCustomerBillsChronological(name);
+        if (bills.length === 0) return;
+        const stored = getCustomerTrueBalance(name);
+        const chained = v47ComputeChainedBalance(name);
+        if (Math.abs(stored - chained) > 0) {
+            mismatches.push({ name, stored, chained, diff: chained - stored });
+        }
+    });
+
+    closeModal('v47-backup-modal');
+    document.getElementById('modal-title').innerText = `🔍 Legacy Audit (${mismatches.length} Found)`;
+    const body = document.getElementById('modal-body');
+
+    if (mismatches.length === 0) {
+        body.innerHTML = `<div class="empty-state">✅ All ${names.length} customers match cleanly with zero legacy gaps!</div>`;
+    } else {
+        body.innerHTML = `<p style="font-size:0.78rem;color:var(--text2);margin-bottom:10px;">These customers have older bill math that differs from their last bill's Remaining Baki. Tap any customer to inspect their Statement or click Fix.</p>` +
+            mismatches.map(m => `
+                <div class="d-row" style="flex-direction:column;gap:4px;padding:10px 0;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <strong style="font-size:0.84rem;">${escapeHtmlAttr(m.name)}</strong>
+                        <button class="btn btn-ghost btn-sm" onclick="showCustDetail('${escapeJsStr(m.name)}')">Inspect →</button>
+                    </div>
+                    <div style="font-size:0.74rem;color:var(--text2);">
+                        Last Bill Baki: <strong>NRS ${m.stored.toLocaleString('en-IN')}</strong> • Chained Math: <strong style="color:var(--red);">NRS ${m.chained.toLocaleString('en-IN')}</strong> (Diff: ${m.diff > 0 ? '+' : ''}${m.diff.toLocaleString('en-IN')})
+                    </div>
+                </div>
+            `).join('');
+    }
+    document.getElementById('bill-modal').classList.add('open');
+}
+
+// Fix New Bill / Edit / Merge bar disappearing on customers who have payment history
+showCustDetail = function(name) {
+    _v46ShowCustDetail(name);
+    const body = document.getElementById('modal-body');
+    if (!body || document.getElementById('v47-cust-actions')) return;
+
+    const bar = document.createElement('div');
+    bar.id = 'v47-cust-actions';
+    bar.style.cssText = 'display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;';
+    bar.innerHTML = `
+        <button class="btn btn-primary btn-sm" style="flex:1.2;" onclick="v47StartNewBillForCustomer('${escapeJsStr(name)}')">🧾 New Bill</button>
+        <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="v47OpenEditCustomer('${escapeJsStr(name)}')">✏️ Edit Info</button>
+        <button class="btn btn-ghost btn-sm" style="flex:1;" onclick="v47OpenMergeCustomer('${escapeJsStr(name)}')">🔗 Merge</button>
+    `;
+    const firstDirectBtn = Array.from(body.children).find(el => el.tagName === 'BUTTON');
+    if (firstDirectBtn) body.insertBefore(bar, firstDirectBtn);
+    else body.appendChild(bar);
+};
+
+// Inject Audit button into Backup modal & update version label
+const _v474InjectUI = v47InjectUI;
+v47InjectUI = function() {
+    _v474InjectUI();
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing v47.5';
+
+    const backupBody = document.querySelector('#v47-backup-modal .modal-body');
+    if (backupBody && !document.getElementById('v47-audit-btn')) {
+        backupBody.insertAdjacentHTML('beforeend', `
+            <div class="sec-div" style="margin-top:14px;">Ledger Health Check</div>
+            <button id="v47-audit-btn" class="btn btn-ghost" style="width:100%;" onclick="v47RunLegacyBalanceAudit()">🔍 Check All Customers for Legacy Gaps</button>
+        `);
+    }
+};
