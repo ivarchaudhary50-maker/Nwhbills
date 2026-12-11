@@ -1708,3 +1708,230 @@ window.onload = async function() {
     if (typeof _v46Onload === 'function') await _v46Onload();
     v47InjectUI();
 };
+
+// ============================================================
+// v47.4: PAYMENT SLIP DISCOUNT / CHHUT BOX
+// ============================================================
+let v47PayModalCurrentBaki = 0;
+let v47LastReceiptDiscount = 0;
+let v47LastReceiptSettled = 0;
+
+function v47UpdatePayModalPreview() {
+    const prev = document.getElementById('v47-pay-live-preview');
+    if (!prev) return;
+    const amt = Math.max(0, parseFloat(document.getElementById('pay-amount-inp')?.value) || 0);
+    const disc = Math.max(0, parseFloat(document.getElementById('pay-discount-inp')?.value) || 0);
+    const settled = amt + disc;
+    if (settled <= 0) {
+        prev.innerHTML = '';
+        return;
+    }
+    const newBaki = Math.round(v47PayModalCurrentBaki - settled);
+    const color = newBaki <= 0 ? 'var(--green)' : 'var(--red)';
+    prev.innerHTML = `Total Settled: <strong>NRS ${Math.round(settled).toLocaleString('en-IN')}</strong> → New Baki: <strong style="color:${color};">NRS ${newBaki.toLocaleString('en-IN')}</strong>`;
+}
+
+function v47AllocateFifoAmount(custBills, specificKey, totalAmt, payDate, payMode, note) {
+    if (!totalAmt || totalAmt <= 0 || !custBills || custBills.length === 0) return;
+
+    if (specificKey) {
+        const specificBill = allBills.find(b => b.key === specificKey);
+        if (specificBill) {
+            const billOwnUnpaid = Math.max(0, (parseFloat(specificBill.billAmount) || 0) - (parseFloat(specificBill.paid) || 0));
+            const directAlloc = custBills.length > 1 && billOwnUnpaid > 0 ? Math.min(totalAmt, billOwnUnpaid) : totalAmt;
+            applyPaymentToSingleBill(specificBill, directAlloc, payDate, payMode, note);
+
+            let leftover = totalAmt - directAlloc;
+            if (leftover > 0 && custBills.length > 1) {
+                for (const b of custBills) {
+                    if (b.key === specificBill.key || leftover <= 0) continue;
+                    const bUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
+                    if (bUnpaid > 0) {
+                        const spill = Math.min(leftover, bUnpaid);
+                        applyPaymentToSingleBill(b, spill, payDate, payMode, note);
+                        leftover -= spill;
+                    }
+                }
+                if (leftover > 0) {
+                    const latest = custBills[custBills.length - 1];
+                    applyPaymentToSingleBill(latest, leftover, payDate, payMode, note);
+                }
+            }
+            return;
+        }
+    }
+
+    let remainingToAllocate = totalAmt;
+    for (const b of custBills) {
+        if (remainingToAllocate <= 0) break;
+        const bOwnUnpaid = Math.max(0, (parseFloat(b.billAmount) || 0) - (parseFloat(b.paid) || 0));
+        if (bOwnUnpaid > 0) {
+            const alloc = Math.min(remainingToAllocate, bOwnUnpaid);
+            applyPaymentToSingleBill(b, alloc, payDate, payMode, note);
+            remainingToAllocate -= alloc;
+        }
+    }
+    if (remainingToAllocate > 0) {
+        const latestBill = custBills[custBills.length - 1];
+        applyPaymentToSingleBill(latestBill, remainingToAllocate, payDate, payMode, note);
+    }
+}
+
+const _v473PayFromLedger = payFromLedger;
+payFromLedger = function(name, baki) {
+    v47PayModalCurrentBaki = parseFloat(baki) || 0;
+    const discInp = document.getElementById('pay-discount-inp');
+    if (discInp) discInp.value = '';
+    _v473PayFromLedger(name, baki);
+    v47UpdatePayModalPreview();
+};
+
+const _v473OpenPayModal = openPayModal;
+openPayModal = function(key, cust, baki) {
+    v47PayModalCurrentBaki = parseFloat(baki) || 0;
+    const discInp = document.getElementById('pay-discount-inp');
+    if (discInp) discInp.value = '';
+    _v473OpenPayModal(key, cust, baki);
+    v47UpdatePayModalPreview();
+};
+
+confirmPayment = function() {
+    const amount = parseFloat(document.getElementById('pay-amount-inp')?.value) || 0;
+    const discount = parseFloat(document.getElementById('pay-discount-inp')?.value) || 0;
+    const note = (document.getElementById('pay-note-inp')?.value || '').trim();
+    const payDate = document.getElementById('pay-date-inp')?.value || todayStr;
+    const payMode = document.getElementById('pay-mode-inp') ? document.getElementById('pay-mode-inp').value : 'Cash';
+
+    if (amount < 0 || discount < 0 || (amount <= 0 && discount <= 0)) {
+        alert('Enter a valid payment amount or discount.');
+        return;
+    }
+
+    const totalSettled = Math.round(amount + discount);
+    const custBills = _payCust ? getCustomerBillsChronological(_payCust) : [];
+
+    if (custBills.length > 0) {
+        if (amount > 0) {
+            v47AllocateFifoAmount(custBills, _payKey, amount, payDate, payMode, note);
+        }
+        if (discount > 0) {
+            const discNote = note ? `Chhut (${note})` : 'Change / Settlement Discount';
+            v47AllocateFifoAmount(custBills, _payKey, discount, payDate, 'Discount', discNote);
+        }
+    }
+
+    let finalBal = 0;
+    if (_payCust) {
+        if (custBills.length > 0) {
+            finalBal = recalculateCustomerLedger(_payCust);
+        } else {
+            const currentCustBal = getCustomerTrueBalance(_payCust);
+            finalBal = Math.max(0, Math.round(currentCustBal - totalSettled));
+            if (!cloudCustomers[_payCust]) cloudCustomers[_payCust] = {};
+            cloudCustomers[_payCust].balance = finalBal.toString();
+            cloudCustomers[_payCust].openingBalance = finalBal.toString();
+            queueDatabaseWrite('nwh/customers/' + _payCust, 'set', cloudCustomers[_payCust]);
+        }
+
+        v47LastReceiptDiscount = Math.round(discount);
+        v47LastReceiptSettled = totalSettled;
+
+        document.getElementById('rec-date').innerText = payDate;
+        document.getElementById('rec-cust').innerText = _payCust;
+        if (document.getElementById('rec-mode')) {
+            document.getElementById('rec-mode').innerText = amount > 0 ? payMode : 'Discount';
+        }
+        document.getElementById('rec-amt').innerText = Math.round(amount).toLocaleString('en-IN');
+        document.getElementById('rec-baki').innerText = Math.round(finalBal).toLocaleString('en-IN');
+        document.getElementById('rec-note').innerText = note || '—';
+
+        const discWrap = document.getElementById('rec-disc-wrap');
+        if (discWrap) {
+            if (discount > 0) {
+                document.getElementById('rec-disc').innerText = Math.round(discount).toLocaleString('en-IN');
+                document.getElementById('rec-settled').innerText = totalSettled.toLocaleString('en-IN');
+                discWrap.style.display = 'block';
+            } else {
+                discWrap.style.display = 'none';
+            }
+        }
+    }
+
+    closeModal('pay-modal');
+    document.getElementById('receipt-modal').classList.add('open');
+    v47ScheduleSnapshotSave();
+    scheduleRender();
+};
+
+shareReceiptWA = function() {
+    const amt = document.getElementById('rec-amt').innerText;
+    const baki = document.getElementById('rec-baki').innerText;
+    const mode = document.getElementById('rec-mode') ? document.getElementById('rec-mode').innerText : 'Cash';
+    const note = document.getElementById('rec-note').innerText;
+    let msg = `🏪 *Rabi Kapada Pasal*\n✅ Payment Received: *NRS ${amt}* (${mode})`;
+    if (v47LastReceiptDiscount > 0) {
+        msg += `\n🏷️ Discount (Chhut): *NRS ${v47LastReceiptDiscount.toLocaleString('en-IN')}*`;
+        msg += `\n🧾 Total Settled: *NRS ${v47LastReceiptSettled.toLocaleString('en-IN')}*`;
+    }
+    msg += `\n🔴 Remaining Baki: *NRS ${baki}*`;
+    if (note !== '—') msg += `\n📝 Note: ${note}`;
+
+    const phone = cloudCustomers[_payCust]?.phone || '';
+    window.open('https://wa.me/' + phone.replace(/\D/g, '') + '?text=' + encodeURIComponent(msg), '_blank');
+};
+
+shareReceiptImageNative = function() {
+    const targetElement = document.getElementById('thermal-receipt');
+    const safeCustName = (_payCust || 'Customer').replace(/[^a-zA-Z0-9]/g, '_');
+    const amt = document.getElementById('rec-amt').innerText;
+    const discTxt = v47LastReceiptDiscount > 0 ? ` + NRS ${v47LastReceiptDiscount.toLocaleString('en-IN')} Discount` : '';
+    shareElementAsImageNative(targetElement, `Receipt-${safeCustName}.png`, `✅ Payment Receipt: NRS ${amt}${discTxt} - ${_payCust}`);
+};
+
+// Label Discount rows cleanly on the Statement of Account
+const _v473ShowLedgerStatement = showLedgerStatement;
+showLedgerStatement = function(custName) {
+    _v473ShowLedgerStatement(custName);
+    const list = document.getElementById('ledger-statement-list');
+    if (list) {
+        list.innerHTML = list.innerHTML.replace(
+            /Payment Received <span style="color:#059669;font-weight:600;">\(Discount\)<\/span>/g,
+            'Discount Allowed <span style="color:#7c3aed;font-weight:600;">(Chhut)</span>'
+        );
+    }
+};
+
+// Inject Discount input in Pay Modal & Discount row in Thermal Receipt
+const _v473InjectUI = v47InjectUI;
+v47InjectUI = function() {
+    _v473InjectUI();
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing v47.4';
+
+    const payAmtInp = document.getElementById('pay-amount-inp');
+    if (payAmtInp && !document.getElementById('pay-discount-inp')) {
+        const discWrap = document.createElement('div');
+        discWrap.id = 'v47-pay-disc-wrap';
+        discWrap.style.marginBottom = '10px';
+        discWrap.innerHTML = `
+            <input type="number" class="inp" id="pay-discount-inp" placeholder="🏷️ Discount / Chhut (optional)" min="0" style="font-size:0.95rem;font-weight:600;text-align:center;color:var(--red);">
+            <div id="v47-pay-live-preview" style="font-size:0.75rem;text-align:center;margin-top:6px;color:var(--text2);font-weight:600;min-height:16px;"></div>
+        `;
+        payAmtInp.insertAdjacentElement('afterend', discWrap);
+        payAmtInp.addEventListener('input', v47UpdatePayModalPreview);
+        document.getElementById('pay-discount-inp').addEventListener('input', v47UpdatePayModalPreview);
+    }
+
+    const recAmt = document.getElementById('rec-amt');
+    const recBox = recAmt ? recAmt.closest('div') : null;
+    if (recBox && !document.getElementById('rec-disc-wrap')) {
+        const discRow = document.createElement('div');
+        discRow.id = 'rec-disc-wrap';
+        discRow.style.cssText = 'display:none;text-align:center;margin-top:8px;padding-top:6px;border-top:1px dashed #cbd5e1;font-size:12.5px;color:#7c3aed;font-weight:700;';
+        discRow.innerHTML = `
+            Discount (Chhut): NRS <span id="rec-disc">0</span>
+            <div style="font-size:11.5px;color:#1a1f36;margin-top:3px;">Total Settled: NRS <span id="rec-settled">0</span></div>
+        `;
+        recBox.appendChild(discRow);
+    }
+};
