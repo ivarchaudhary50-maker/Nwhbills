@@ -1,12 +1,12 @@
 // ============================================================
-// RABI KAPADA PASAL - CLOUD BILLING ENGINE (v46.0 IRONCLAD)
+// RABI KAPADA PASAL - CLOUD BILLING ENGINE (v46.1 IRONCLAD)
 // ============================================================
 
 function safeGetLocal(k) { try { return localStorage.getItem(k); } catch(e) { return null; } }
 function safeSetLocal(k, v) { try { localStorage.setItem(k, v); } catch(e) {} }
 function escapeJsStr(str) { return String(str || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, '\\n'); }
 function escapeHtmlAttr(str) { return String(str || '').replace(/&/g, '&amp;').replace(/'/g, '&#39;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
-function sanitizeCustomerKey(name) { return String(name || '').replace(/[.#$\[\]\/]/g, ' ').replace(/\s+/g, ' ').trim(); }
+function sanitizeCustomerKey(name) { return String(name || '').replace(/[\x00-\x1F\x7F.#$\[\]\/]/g, ' ').replace(/\s+/g, ' ').trim(); }
 
 const EMPTY_IMG = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
 
@@ -109,6 +109,7 @@ let allBills = [];
 let allPokas = [];
 
 let inventoryList = [];
+let inventoryLoadedFromCloud = false;
 let cloudCustomers = {};
 let cloudNextInvoice = parseInt(safeGetLocal('nwh_next_inv') || '1001', 10);
 let db = null;
@@ -129,6 +130,43 @@ function debounce(func, delay = 300) {
         clearTimeout(timeout);
         timeout = setTimeout(() => func.apply(this, args), delay);
     };
+}
+
+// ============================================================
+// INJECT ENHANCED UI CONTROLS (NO INDEX.HTML EDIT NEEDED)
+// ============================================================
+function injectEnhancedUIButtons() {
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing System v46.1';
+
+    // 1. Add VCF Contact Import + Paste Contact buttons right below "Import from Phone Contacts"
+    const contactBtn = document.querySelector('.contact-btn');
+    if (contactBtn && !document.getElementById('alt-contact-tools')) {
+        const wrap = document.createElement('div');
+        wrap.id = 'alt-contact-tools';
+        wrap.className = 'no-print';
+        wrap.style.cssText = 'display:flex; gap:8px; margin:-4px 0 10px 0;';
+        wrap.innerHTML = `
+            <input type="file" id="vcf-file-input" accept=".vcf,text/vcard,text/x-vcard" style="display:none;">
+            <button type="button" class="btn btn-ghost btn-sm" style="flex:1;" onclick="document.getElementById('vcf-file-input').click()">📁 Import .vcf Contacts</button>
+            <button type="button" class="btn btn-ghost btn-sm" style="flex:1;" onclick="pasteContactFromClipboard()">📋 Paste Contact</button>
+        `;
+        contactBtn.insertAdjacentElement('afterend', wrap);
+        const vcfInput = document.getElementById('vcf-file-input');
+        if (vcfInput) vcfInput.addEventListener('change', handleVCFFileUpload);
+    }
+
+    // 2. Add "Recover from Bills" button in Item Catalog header
+    const invHeader = document.querySelector('#panel-inventory .card-header');
+    if (invHeader && !document.getElementById('recover-catalog-btn')) {
+        const recBtn = document.createElement('button');
+        recBtn.id = 'recover-catalog-btn';
+        recBtn.type = 'button';
+        recBtn.className = 'btn btn-green btn-sm no-print';
+        recBtn.innerText = '🔄 Recover from Bills';
+        recBtn.onclick = () => recoverCatalogFromBillHistory(false);
+        invHeader.appendChild(recBtn);
+    }
 }
 
 // ============================================================
@@ -531,8 +569,10 @@ async function startDatabaseListeners() {
     invRef.off();
     invRef.on('value', s => {
         const val = s.val();
+        inventoryLoadedFromCloud = true;
         if (Array.isArray(val)) inventoryList = val;
         else if (val && typeof val === 'object') inventoryList = Object.values(val);
+        else inventoryList = [];
         renderInventory();
         renderInventoryCatalog();
         buildCategoryFilters();
@@ -686,7 +726,105 @@ function openLedgerAdjustmentModal(custName) {
 }
 
 // ============================================================
-// CUSTOMER AUTO-FILL, CONTACT PICKER & SEARCH LOGIC
+// CUSTOMER-SPECIFIC SMART PRICING ENGINE
+// ============================================================
+function findMatchedCustomerKey(rawName) {
+    const clean = (rawName || '').trim().toLowerCase();
+    if (!clean || clean === 'walk-in customer') return null;
+    for (const key in cloudCustomers) {
+        if (key.toLowerCase() === clean) return key;
+    }
+    return null;
+}
+
+function getCustomerItemRate(custName, itemDesc) {
+    const descClean = (itemDesc || '').trim();
+    if (!descClean) return { rate: '', source: '' };
+    const descLower = descClean.toLowerCase();
+    const rateKey = sanitizeCustomerKey(descClean).toLowerCase();
+    const matchedCust = findMatchedCustomerKey(custName) || ((custName || '').trim() !== 'Walk-in Customer' ? (custName || '').trim() : null);
+
+    if (matchedCust) {
+        // 1. Check explicitly saved customer customRates
+        const cu = cloudCustomers[matchedCust];
+        if (cu && cu.customRates && cu.customRates[rateKey] !== undefined && cu.customRates[rateKey] !== '') {
+            return { rate: String(cu.customRates[rateKey]), source: 'customer' };
+        }
+
+        // 2. Retroactively scan past bills (newest first) for this customer's last agreed rate
+        const custLower = matchedCust.toLowerCase();
+        for (let i = allBills.length - 1; i >= 0; i--) {
+            const b = allBills[i];
+            if (!b || !b.customer || b.customer.toLowerCase() !== custLower) continue;
+            if (!Array.isArray(b.items)) continue;
+            for (let j = b.items.length - 1; j >= 0; j--) {
+                const it = b.items[j];
+                if (it && (it.desc || '').trim().toLowerCase() === descLower) {
+                    const r = parseFloat(it.rate) || 0;
+                    if (r > 0) return { rate: String(r), source: 'customer' };
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to Catalog Base Wholesale Rate
+    const catalog = getNormalizedCatalog();
+    const matchedCat = catalog.find(c => c.name.toLowerCase() === descLower);
+    if (matchedCat && matchedCat.rate) {
+        return { rate: String(matchedCat.rate), source: 'catalog' };
+    }
+    return { rate: '', source: '' };
+}
+
+function saveCustomerCustomRates(custName, items) {
+    if (!custName || custName === 'Walk-in Customer' || !Array.isArray(items)) return;
+    if (!cloudCustomers[custName]) cloudCustomers[custName] = { balance: "0", openingBalance: "0" };
+    if (!cloudCustomers[custName].customRates || typeof cloudCustomers[custName].customRates !== 'object') {
+        cloudCustomers[custName].customRates = {};
+    }
+    let changed = false;
+    items.forEach(it => {
+        const desc = (it.desc || '').trim();
+        const rate = parseFloat(it.rate) || 0;
+        if (desc && rate > 0) {
+            const rKey = sanitizeCustomerKey(desc).toLowerCase();
+            if (rKey && cloudCustomers[custName].customRates[rKey] !== String(rate)) {
+                cloudCustomers[custName].customRates[rKey] = String(rate);
+                changed = true;
+            }
+        }
+    });
+    if (changed) {
+        queueDatabaseWrite('nwh/customers/' + custName + '/customRates', 'update', cloudCustomers[custName].customRates);
+    }
+}
+
+function getAllCustomerRatesSummary(custName) {
+    const rateMap = new Map();
+    const custBills = getCustomerBillsChronological(custName);
+    custBills.forEach(b => {
+        if (!Array.isArray(b.items)) return;
+        b.items.forEach(it => {
+            const desc = (it.desc || '').trim();
+            const r = parseFloat(it.rate) || 0;
+            if (desc && r > 0) rateMap.set(desc.toLowerCase(), { name: desc, rate: r });
+        });
+    });
+    const cu = cloudCustomers[custName];
+    if (cu && cu.customRates && typeof cu.customRates === 'object') {
+        Object.entries(cu.customRates).forEach(([k, v]) => {
+            const r = parseFloat(v) || 0;
+            if (r > 0) {
+                const existing = rateMap.get(k);
+                rateMap.set(k, { name: existing ? existing.name : k, rate: r });
+            }
+        });
+    }
+    return Array.from(rateMap.values());
+}
+
+// ============================================================
+// CUSTOMER AUTO-FILL, CONTACT IMPORT (.VCF + PASTE + PICKER) & SEARCH
 // ============================================================
 function triggerCustomerAutoFill() {
     const nameEl = document.getElementById('customer-name');
@@ -694,12 +832,8 @@ function triggerCustomerAutoFill() {
     const rawName = nameEl.value.trim();
     if (!rawName) return;
 
-    const searchName = rawName.toLowerCase();
-    let matchedKey = null; let cu = null;
-
-    for (let key in cloudCustomers) {
-        if (key.toLowerCase() === searchName) { matchedKey = key; cu = cloudCustomers[key]; break; }
-    }
+    const matchedKey = findMatchedCustomerKey(rawName);
+    const cu = matchedKey ? cloudCustomers[matchedKey] : null;
 
     if (cu) {
         document.getElementById('customer-phone').value = cu.phone || '';
@@ -710,11 +844,56 @@ function triggerCustomerAutoFill() {
             calc();
         }
     }
+
+    // Re-evaluate item rates for this customer (without overwriting manually typed rates)
+    document.querySelectorAll('#invoice-items .item-desc').forEach(el => {
+        if (el.value.trim()) checkAndAutoFillRate(el, true);
+    });
+}
+
+function applyImportedContactToForm(cName, cPhone, cAddress = '') {
+    const cleanName = sanitizeCustomerKey(cName);
+    const cleanPhone = String(cPhone || '').replace(/[^0-9+]/g, '');
+    const finalDisplayName = cleanName || cleanPhone;
+    if (!finalDisplayName) return false;
+
+    const matchedKey = findMatchedCustomerKey(finalDisplayName) || finalDisplayName;
+
+    if (!cloudCustomers[matchedKey]) {
+        cloudCustomers[matchedKey] = { balance: "0", openingBalance: "0", phone: "", address: "" };
+    }
+    if (cleanPhone) cloudCustomers[matchedKey].phone = cleanPhone;
+    if (cAddress) cloudCustomers[matchedKey].address = cAddress;
+
+    document.getElementById('customer-name').value = matchedKey;
+    document.getElementById('customer-phone').value = cleanPhone || cloudCustomers[matchedKey].phone || '';
+    document.getElementById('customer-address').value = cAddress || cloudCustomers[matchedKey].address || '';
+
+    if (!editBillKey) {
+        document.getElementById('prev-balance').value = getCustomerTrueBalance(matchedKey);
+        calc();
+    }
+
+    document.querySelectorAll('#invoice-items .item-desc').forEach(el => {
+        if (el.value.trim()) checkAndAutoFillRate(el, true);
+    });
+
+    queueDatabaseWrite('nwh/customers/' + matchedKey, 'set', cloudCustomers[matchedKey]);
+    populateCustomerList();
+    scheduleRender();
+
+    const searchBox = document.getElementById('db-search');
+    if (searchBox) {
+        searchBox.placeholder = `✅ ${matchedKey} imported!`;
+        setTimeout(() => { searchBox.placeholder = "🔍 Search cloud database..."; }, 3000);
+    }
+    autoSaveState();
+    return true;
 }
 
 async function pickPhoneContact() {
     if (!('contacts' in navigator && 'ContactsManager' in window)) {
-        alert("Contact Picker is only supported in Chrome on Android (opened directly, not inside an in-app browser).");
+        alert("Native Contact Picker isn't supported here. Use '📁 Import .vcf Contacts' or '📋 Paste Contact' right below.");
         return;
     }
     try {
@@ -723,19 +902,19 @@ async function pickPhoneContact() {
             : ['name', 'tel'];
         const props = ['name', 'tel'].filter(p => supported.includes(p));
         if (props.length === 0) {
-            alert("⚠️ This browser does not allow reading contact names or phone numbers.");
+            alert("⚠️ Browser blocked contact fields. Use '📁 Import .vcf Contacts' or '📋 Paste Contact' below.");
             return;
         }
 
         const contacts = await navigator.contacts.select(props, { multiple: false });
         if (!contacts || contacts.length === 0) {
+            alert("⚠️ Chrome returned an empty contact (known Android Chrome bug).\n\nUse '📁 Import .vcf Contacts' to import your phonebook once, or '📋 Paste Contact' right below.");
             return;
         }
 
         const contact = contacts[0] || {};
         const nameList = Array.isArray(contact.name) ? contact.name : (contact.name ? [contact.name] : []);
         const rawName = nameList.find(n => n && String(n).trim() !== '') || '';
-        const cName = sanitizeCustomerKey(rawName);
 
         let cPhone = '';
         const telList = Array.isArray(contact.tel) ? contact.tel : (contact.tel ? [contact.tel] : []);
@@ -744,48 +923,176 @@ async function pickPhoneContact() {
             if (cleaned) { cPhone = cleaned; break; }
         }
 
-        if (!cName && !cPhone) {
-            alert("⚠️ Selected contact had no name or number. Make sure Chrome has Contacts permission in Phone Settings.");
+        if (!applyImportedContactToForm(rawName, cPhone)) {
+            alert("⚠️ Selected contact had no readable name or phone number.");
+        }
+    } catch (ex) {
+        if (ex && ex.name !== 'AbortError') {
+            alert("⚠️ Contact picker error: " + ex.message + "\nUse '📁 Import .vcf Contacts' or '📋 Paste Contact' below.");
+        }
+    }
+}
+
+function decodeQuotedPrintableUTF8(str) {
+    try {
+        const bytes = [];
+        for (let i = 0; i < str.length; i++) {
+            if (str[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(str.substr(i + 1, 2))) {
+                bytes.push(parseInt(str.substr(i + 1, 2), 16));
+                i += 2;
+            } else {
+                bytes.push(str.charCodeAt(i));
+            }
+        }
+        return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+    } catch (e) {
+        return str;
+    }
+}
+
+function parseVCardText(rawText) {
+    const text = String(rawText || '')
+        .replace(/=\r?\n/g, '')          // Quoted-printable soft breaks
+        .replace(/\r?\n[ \t]/g, '');     // Standard vCard line folding
+
+    const cards = text.split(/BEGIN:VCARD/i).slice(1);
+    const results = [];
+
+    cards.forEach(block => {
+        const lines = block.split(/\r?\n/);
+        let fn = '', nFallback = '', phone = '', address = '';
+
+        lines.forEach(line => {
+            const colonIdx = line.indexOf(':');
+            if (colonIdx === -1) return;
+            const meta = line.slice(0, colonIdx).toUpperCase();
+            let val = line.slice(colonIdx + 1).trim();
+            if (!val) return;
+
+            if (meta.includes('QUOTED-PRINTABLE')) {
+                val = decodeQuotedPrintableUTF8(val);
+            }
+
+            if (meta === 'FN' || meta.startsWith('FN;')) {
+                if (!fn) fn = val;
+            } else if (meta === 'N' || meta.startsWith('N;')) {
+                if (!nFallback) {
+                    const parts = val.split(';').map(s => s.trim()).filter(Boolean);
+                    if (parts.length >= 2) nFallback = (parts[1] + ' ' + parts[0]).trim();
+                    else if (parts.length === 1) nFallback = parts[0];
+                }
+            } else if (meta === 'TEL' || meta.startsWith('TEL;') || meta.includes('.TEL')) {
+                if (!phone) {
+                    const cleaned = val.replace(/[^0-9+]/g, '');
+                    if (cleaned) phone = cleaned;
+                }
+            } else if (meta === 'ADR' || meta.startsWith('ADR;')) {
+                if (!address) {
+                    address = val.split(';').map(s => s.trim()).filter(Boolean).join(', ');
+                }
+            }
+        });
+
+        const finalName = sanitizeCustomerKey(fn || nFallback);
+        if (finalName || phone) {
+            results.push({ name: finalName || phone, phone, address });
+        }
+    });
+
+    return results;
+}
+
+function handleVCFFileUpload(event) {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+        const parsed = parseVCardText(e.target.result);
+        event.target.value = '';
+
+        if (parsed.length === 0) {
+            alert("⚠️ No readable contacts found in that .vcf file.");
             return;
         }
 
-        const finalDisplayName = cName || cPhone;
-
-        let matchedKey = Object.keys(cloudCustomers || {}).find(
-            k => k.toLowerCase() === finalDisplayName.toLowerCase()
-        ) || finalDisplayName;
-
-        if (!cloudCustomers[matchedKey]) {
-            cloudCustomers[matchedKey] = { balance: "0", openingBalance: "0", phone: "", address: "" };
-        }
-        if (cPhone) {
-            cloudCustomers[matchedKey].phone = cPhone;
+        if (parsed.length === 1) {
+            const c = parsed[0];
+            applyImportedContactToForm(c.name, c.phone, c.address);
+            alert(`✅ Imported ${c.name} (${c.phone || 'no number'})`);
+            return;
         }
 
-        document.getElementById('customer-name').value = matchedKey;
-        document.getElementById('customer-phone').value = cPhone || cloudCustomers[matchedKey].phone || '';
-        document.getElementById('customer-address').value = cloudCustomers[matchedKey].address || '';
-
-        if (!editBillKey) {
-            document.getElementById('prev-balance').value = getCustomerTrueBalance(matchedKey);
-            calc();
+        if (!confirm(`Found ${parsed.length} contacts in "${file.name}".\n\nImport all into your Cloud Customer Ledger & Search? (Existing balances will NOT be overwritten)`)) {
+            return;
         }
 
-        queueDatabaseWrite('nwh/customers/' + matchedKey, 'set', cloudCustomers[matchedKey]);
-        populateCustomerList();
-        scheduleRender();
+        const batchUpdates = {};
+        let addedCount = 0;
+        let updatedCount = 0;
 
-        const searchBox = document.getElementById('db-search');
-        if (searchBox) {
-            searchBox.placeholder = `✅ ${matchedKey} imported!`;
-            setTimeout(() => { searchBox.placeholder = "🔍 Search cloud database..."; }, 3000);
+        parsed.forEach(c => {
+            const matchedKey = findMatchedCustomerKey(c.name) || c.name;
+            if (!cloudCustomers[matchedKey]) {
+                cloudCustomers[matchedKey] = {
+                    balance: "0",
+                    openingBalance: "0",
+                    phone: c.phone || "",
+                    address: c.address || ""
+                };
+                batchUpdates[matchedKey] = cloudCustomers[matchedKey];
+                addedCount++;
+            } else {
+                let touched = false;
+                if (c.phone && !cloudCustomers[matchedKey].phone) {
+                    cloudCustomers[matchedKey].phone = c.phone;
+                    touched = true;
+                }
+                if (c.address && !cloudCustomers[matchedKey].address) {
+                    cloudCustomers[matchedKey].address = c.address;
+                    touched = true;
+                }
+                if (touched) {
+                    batchUpdates[matchedKey] = cloudCustomers[matchedKey];
+                    updatedCount++;
+                }
+            }
+        });
+
+        if (Object.keys(batchUpdates).length > 0) {
+            queueDatabaseWrite('nwh/customers', 'update', batchUpdates);
+            populateCustomerList();
+            scheduleRender();
         }
-        autoSaveState();
-    } catch (ex) {
-        if (ex && ex.name !== 'AbortError') {
-            alert("⚠️ Contact import failed: " + ex.message + "\nCheck Chrome's Contacts permission in Phone Settings.");
-        }
+        alert(`✅ Bulk import complete!\n• Added: ${addedCount} new contacts\n• Updated: ${updatedCount} existing contacts\n\nYou can now search any of them in "Search cloud database..."`);
+    };
+    reader.readAsText(file);
+}
+
+async function pasteContactFromClipboard() {
+    let raw = '';
+    if (navigator.clipboard && navigator.clipboard.readText) {
+        try { raw = (await navigator.clipboard.readText() || '').trim(); } catch (e) {}
     }
+    if (!raw) {
+        raw = prompt("Paste contact name & phone (e.g. Bipson Collection Kohalpur 9845071700):");
+        if (!raw) return;
+    }
+
+    // Extract phone number (7-15 digits, optional + / spaces / dashes)
+    const phoneMatch = raw.match(/(?:\+?\d[\d\s\-]{6,16}\d)/);
+    let phone = '';
+    let namePart = raw;
+    if (phoneMatch) {
+        phone = phoneMatch[0].replace(/[^0-9+]/g, '');
+        namePart = raw.replace(phoneMatch[0], ' ').replace(/[:,\-\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    if (!namePart && !phone) {
+        alert("⚠️ Could not read a contact name or phone number.");
+        return;
+    }
+
+    applyImportedContactToForm(namePart || phone, phone);
 }
 
 function saveCustomerOnly() {
@@ -812,17 +1119,23 @@ const debouncedSearchDB = debounce(() => {
     if (!q) { res.style.display = 'none'; return; }
 
     let html = '';
+    let custMatches = 0;
     Object.keys(cloudCustomers || {}).forEach(c => {
+        if (custMatches >= 25) return;
         const phone = String(cloudCustomers[c]?.phone || '');
         if (c.toLowerCase().includes(q) || (phone && phone.toLowerCase().includes(q))) {
             html += `<div class="sr-item" onclick="document.getElementById('customer-name').value='${escapeJsStr(c)}'; triggerCustomerAutoFill(); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';"><span>👤 ${escapeHtmlAttr(c)}</span><small style="color:var(--text3)">${escapeHtmlAttr(phone)}</small></div>`;
+            custMatches++;
         }
     });
-    allBills.forEach(b => {
+    let billMatches = 0;
+    for (let i = allBills.length - 1; i >= 0 && billMatches < 15; i--) {
+        const b = allBills[i];
         if (String(b.invoiceNum || '').includes(q) || String(b.customer || '').toLowerCase().includes(q)) {
             html += `<div class="sr-item" onclick="loadBillForEdit('${b.key}'); document.getElementById('db-search').value=''; document.getElementById('search-results').style.display='none';">🧾 Invoice #${escapeHtmlAttr(b.invoiceNum)} - ${escapeHtmlAttr(b.customer)}</div>`;
+            billMatches++;
         }
-    });
+    }
 
     if (html) {
         res.innerHTML = html;
@@ -834,7 +1147,7 @@ const debouncedSearchDB = debounce(() => {
 }, 250);
 
 // ============================================================
-// CATALOG NORMALIZATION & INVENTORY MANAGEMENT
+// CATALOG NORMALIZATION, RECOVERY & INVENTORY MANAGEMENT
 // ============================================================
 function normalizeCatalogItem(entry) {
     if (!entry) return null;
@@ -859,6 +1172,62 @@ function getNormalizedCatalog() {
     return Array.from(map.values());
 }
 
+function recoverCatalogFromBillHistory(silent = false) {
+    if (!Array.isArray(allBills) || allBills.length === 0) {
+        if (!silent) alert("⚠️ No bills loaded yet. Wait for '🟢 Synced' and tap again.");
+        return;
+    }
+
+    const mergedMap = new Map();
+
+    // 1. Seed from all past bills (oldest -> newest so latest rate/code wins)
+    allBills.forEach(b => {
+        if (!b || !Array.isArray(b.items)) return;
+        b.items.forEach(it => {
+            const desc = (it.desc || '').trim();
+            if (!desc || desc.toLowerCase() === 'item') return;
+            const key = desc.toLowerCase();
+            const prev = mergedMap.get(key) || { name: desc, code: '', rate: '', category: '' };
+            const rateNum = parseFloat(it.rate) || 0;
+            mergedMap.set(key, {
+                name: desc,
+                code: (it.code || '').trim() || prev.code,
+                rate: rateNum > 0 ? String(rateNum) : prev.rate,
+                category: prev.category
+            });
+        });
+    });
+
+    // 2. Overlay current catalog items so existing tags/rates are preserved
+    let existingCount = 0;
+    getNormalizedCatalog().forEach(it => {
+        existingCount++;
+        const key = it.name.toLowerCase();
+        const prev = mergedMap.get(key);
+        mergedMap.set(key, {
+            name: it.name,
+            code: it.code || (prev ? prev.code : ''),
+            rate: it.rate || (prev ? prev.rate : ''),
+            category: it.category || (prev ? prev.category : '')
+        });
+    });
+
+    const recoveredList = Array.from(mergedMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const newlyAdded = Math.max(0, recoveredList.length - existingCount);
+
+    inventoryList = recoveredList;
+    inventoryLoadedFromCloud = true;
+    safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+    renderInventory();
+    renderInventoryCatalog();
+    buildCategoryFilters();
+    queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
+
+    if (!silent) {
+        alert(`✅ Catalog recovered!\n• Total items now: ${recoveredList.length}\n• Restored from past bills: ${newlyAdded}`);
+    }
+}
+
 function renderInventory() {
     let dl = document.getElementById('inventory-list');
     if (!dl) {
@@ -880,10 +1249,10 @@ function renderInventoryCatalog() {
     if (!container) return;
     const catalog = getNormalizedCatalog();
     if (catalog.length === 0) {
-        container.innerHTML = `<div class="empty-state">No items in catalog</div>`;
+        container.innerHTML = `<div class="empty-state">No items in catalog.<br><br><button class="btn btn-green btn-sm" onclick="recoverCatalogFromBillHistory(false)">🔄 Recover from Bill History</button></div>`;
         return;
     }
-    let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Rate</th><th>Action</th></tr></thead><tbody>`;
+    let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Base Rate</th><th>Action</th></tr></thead><tbody>`;
     catalog.forEach((it) => {
         html += `<tr>
             <td><strong>${escapeHtmlAttr(it.name)}</strong>${it.category ? `<br><span style="font-size:10px;color:var(--text3)">${escapeHtmlAttr(it.category)}</span>` : ''}</td>
@@ -904,8 +1273,15 @@ function addItemToCatalogFromUI() {
 
     if (!name) { alert("Garment description is required"); return; }
 
+    const target = name.toLowerCase();
+    const idx = (inventoryList || []).findIndex(raw => {
+        const norm = normalizeCatalogItem(raw);
+        return norm && norm.name.toLowerCase() === target;
+    });
     const newItem = { name, code, rate, category: cat };
-    inventoryList.push(newItem);
+    if (idx >= 0) inventoryList[idx] = newItem;
+    else inventoryList.push(newItem);
+
     safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
     renderInventory();
     renderInventoryCatalog();
@@ -917,7 +1293,7 @@ function addItemToCatalogFromUI() {
     document.getElementById('new-item-rate-input').value = '';
     document.getElementById('new-item-cat-input').value = '';
 
-    alert("✅ Added to catalog");
+    alert("✅ Saved to catalog");
 }
 
 function deleteCatalogItem(itemName) {
@@ -945,14 +1321,18 @@ function filterInventoryList() {
 }
 
 function saveNewItems(items) {
+    // SAFETY LOCK: Never overwrite cloud inventory before Firebase has loaded the existing catalog
+    if (!inventoryLoadedFromCloud) return;
+
     let changed = false;
     const catalog = getNormalizedCatalog();
     const catalogNames = catalog.map(c => c.name.toLowerCase());
 
     items.forEach(it => {
-        if (it.desc && !catalogNames.includes(it.desc.toLowerCase())) {
-            inventoryList.push({ name: it.desc, code: it.code || '', rate: it.rate || '', category: '' });
-            catalogNames.push(it.desc.toLowerCase());
+        const desc = (it.desc || '').trim();
+        if (desc && desc.toLowerCase() !== 'item' && !catalogNames.includes(desc.toLowerCase())) {
+            inventoryList.push({ name: desc, code: it.code || '', rate: it.rate || '', category: '' });
+            catalogNames.push(desc.toLowerCase());
             changed = true;
         }
     });
@@ -966,7 +1346,7 @@ function saveNewItems(items) {
 }
 
 // ============================================================
-// CATEGORY FILTERS & LIVE SUGGESTION BAR
+// CATEGORY FILTERS & LIVE SUGGESTION BAR (SHOWS CUSTOMER RATES)
 // ============================================================
 let suggestionListenersBound = false;
 
@@ -1035,7 +1415,9 @@ function updateSuggestions(target) {
     if (isCustomerField) {
         bar.innerHTML = '';
         const custNames = Object.keys(cloudCustomers || {});
-        const filtered = query ? custNames.filter(n => n.toLowerCase().includes(query)) : custNames;
+        const filtered = query
+            ? custNames.filter(n => n.toLowerCase().includes(query) || String(cloudCustomers[n]?.phone || '').includes(query))
+            : custNames;
         if (filtered.length === 0) { bar.style.display = 'none'; return; }
 
         filtered.slice(0, 15).forEach(name => {
@@ -1050,7 +1432,6 @@ function updateSuggestions(target) {
             btn.onclick = () => {
                 target.value = name;
                 triggerCustomerAutoFill();
-                document.querySelectorAll('.item-desc').forEach(el => checkAndAutoFillRate(el));
                 bar.style.display = 'none';
                 autoSaveState();
             };
@@ -1071,20 +1452,36 @@ function updateSuggestions(target) {
 
         if (filtered.length === 0 && !activeCatFilter) { bar.style.display = 'none'; return; }
 
+        const currentCust = (document.getElementById('customer-name')?.value || '').trim();
+
         filtered.slice(0, 15).forEach(it => {
             const btn = document.createElement('button');
             btn.className = 's-btn';
-            let meta = [];
-            if (it.code) meta.push(it.code);
-            if (it.rate) meta.push(`Rs.${it.rate}`);
-            btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${meta.length ? `<small>${escapeHtmlAttr(meta.join(' • '))}</small>` : ''}`;
+            const rateInfo = getCustomerItemRate(currentCust, it.name);
+            let metaHtml = '';
+            const parts = [];
+            if (it.code) parts.push(escapeHtmlAttr(it.code));
+            if (rateInfo.rate) {
+                if (rateInfo.source === 'customer') {
+                    parts.push(`<span style="color:#34d399;font-weight:700;">★ Rs.${escapeHtmlAttr(rateInfo.rate)}</span>`);
+                } else {
+                    parts.push(`Rs.${escapeHtmlAttr(rateInfo.rate)}`);
+                }
+            }
+            if (parts.length) metaHtml = `<small>${parts.join(' • ')}</small>`;
+            btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${metaHtml}`;
 
             btn.onmousedown = (e) => e.preventDefault();
             btn.ontouchstart = (e) => e.preventDefault();
 
             btn.onclick = () => {
                 target.value = it.name;
-                if (target.classList.contains('item-desc')) checkAndAutoFillRate(target);
+                if (target.classList.contains('item-desc')) {
+                    const row = target.closest('tr');
+                    const rateInp = row ? row.querySelector('.rate') : null;
+                    if (rateInp) rateInp.dataset.manualRate = 'false';
+                    checkAndAutoFillRate(target, true);
+                }
                 if (target.classList.contains('poka-desc-inp')) syncPokaCountValue();
                 bar.style.display = 'none';
                 autoSaveState();
@@ -1304,6 +1701,7 @@ const tDD = String(todayObj.getDate()).padStart(2, '0');
 const todayStr = `${todayObj.getFullYear()}-${tMM}-${tDD}`;
 
 window.onload = async function() {
+    injectEnhancedUIButtons();
     initNpCal();
     initSuggestionBar();
     syncQueue = await loadOutboxFromIDB();
@@ -1448,7 +1846,6 @@ function handleScannedCode(rawCode, closeCamera = true) {
 
     const descToUse = matched ? matched.name : code;
     const codeToUse = matched ? (matched.code || code) : code;
-    const rateToUse = matched ? (matched.rate || '') : '';
 
     const emptyRow = Array.from(document.querySelectorAll('#invoice-items tr')).find(
         r => !r.querySelector('.item-desc').value.trim() && (parseFloat(r.querySelector('.qty').value) || 0) === 0
@@ -1458,8 +1855,7 @@ function handleScannedCode(rawCode, closeCamera = true) {
         emptyRow.querySelector('.item-desc').value = descToUse;
         emptyRow.querySelector('.item-code').value = codeToUse;
         emptyRow.querySelector('.qty').value = 1;
-        if (rateToUse) emptyRow.querySelector('.rate').value = rateToUse;
-        checkAndAutoFillRate(emptyRow.querySelector('.item-desc'));
+        checkAndAutoFillRate(emptyRow.querySelector('.item-desc'), true);
     } else {
         const existingRow = Array.from(document.querySelectorAll('#invoice-items tr')).find(
             r => r.querySelector('.item-desc').value.trim().toLowerCase() === descToUse.toLowerCase()
@@ -1468,9 +1864,9 @@ function handleScannedCode(rawCode, closeCamera = true) {
             const qtyInput = existingRow.querySelector('.qty');
             qtyInput.value = (parseInt(qtyInput.value, 10) || 0) + 1;
         } else {
-            addRow(descToUse, 1, rateToUse, codeToUse);
+            addRow(descToUse, 1, '', codeToUse);
             const lastRow = document.getElementById('invoice-items').lastElementChild;
-            if (lastRow) checkAndAutoFillRate(lastRow.querySelector('.item-desc'));
+            if (lastRow) checkAndAutoFillRate(lastRow.querySelector('.item-desc'), true);
         }
     }
     calc();
@@ -1731,13 +2127,13 @@ function syncPokasToInvoice() {
             emptyRow.dataset.fromPoka = 'true';
             emptyRow.querySelector('.item-desc').value = desc;
             emptyRow.querySelector('.qty').value = qty;
-            checkAndAutoFillRate(emptyRow.querySelector('.item-desc'));
+            checkAndAutoFillRate(emptyRow.querySelector('.item-desc'), true);
         } else {
             addRow(desc, qty, '', '');
             const lastRow = document.getElementById('invoice-items').lastElementChild;
             if (lastRow) {
                 lastRow.dataset.fromPoka = 'true';
-                checkAndAutoFillRate(lastRow.querySelector('.item-desc'));
+                checkAndAutoFillRate(lastRow.querySelector('.item-desc'), true);
             }
         }
         addedCount++;
@@ -1760,25 +2156,48 @@ function syncPokasToInvoice() {
 }
 
 // ============================================================
-// INVOICE CORE
+// INVOICE CORE (WITH PER-CUSTOMER RATE AUTO-FILL)
 // ============================================================
-function checkAndAutoFillRate(inputElement) {
+function checkAndAutoFillRate(inputElement, forceRefresh = false) {
     const row = inputElement.closest('tr');
     if (!row) return;
-    const desc = inputElement.value.trim().toLowerCase();
-    const catalog = getNormalizedCatalog();
-    const matched = catalog.find(c => c.name.toLowerCase() === desc);
+    const desc = inputElement.value.trim();
+    if (!desc) return;
 
-    if (matched) {
-        const rateInp = row.querySelector('.rate');
-        const codeInp = row.querySelector('.item-code');
-        if (matched.rate && !rateInp.value) rateInp.value = matched.rate;
-        if (matched.code && !codeInp.value) codeInp.value = matched.code;
+    const rateInp = row.querySelector('.rate');
+    const codeInp = row.querySelector('.item-code');
+
+    const catalog = getNormalizedCatalog();
+    const matched = catalog.find(c => c.name.toLowerCase() === desc.toLowerCase());
+    if (matched && matched.code && !codeInp.value) {
+        codeInp.value = matched.code;
+    }
+
+    const currentCust = (document.getElementById('customer-name')?.value || '').trim();
+    const rateInfo = getCustomerItemRate(currentCust, desc);
+
+    const canAutoSet = !rateInp.value ||
+        (forceRefresh && rateInp.dataset.manualRate !== 'true') ||
+        rateInp.dataset.autoRate === 'true';
+
+    if (rateInfo.rate && canAutoSet) {
+        rateInp.value = rateInfo.rate;
+        rateInp.dataset.autoRate = 'true';
+        rateInp.dataset.rateSource = rateInfo.source;
+        rateInp.style.color = rateInfo.source === 'customer' ? 'var(--green)' : '';
+        rateInp.title = rateInfo.source === 'customer'
+            ? `Customer's last rate for ${desc}`
+            : `Catalog base rate`;
         calc();
     }
 }
 
 function manualRateOverride(inputElement) {
+    inputElement.dataset.manualRate = 'true';
+    inputElement.dataset.autoRate = 'false';
+    inputElement.dataset.rateSource = 'manual';
+    inputElement.style.color = '';
+    inputElement.title = '';
     calc();
 }
 
@@ -1792,6 +2211,10 @@ function addRow(desc = '', qty = '', rate = '', code = '') {
         <td class="amount">0</td>
         <td class="no-print"><button class="del-row" onclick="this.closest('tr').remove();calc();throttledAutoSave();">✕</button></td>`;
     tbody.appendChild(tr);
+    if (rate) {
+        const rateInp = tr.querySelector('.rate');
+        if (rateInp) rateInp.dataset.manualRate = 'true';
+    }
     if (qty || rate) calc();
 }
 
@@ -2443,6 +2866,7 @@ function commitPendingBillToDatabase() {
         else allBills.push(updatedBill);
 
         queueDatabaseWrite('nwh/bills/' + editBillKey, 'update', pendingBill);
+        saveCustomerCustomRates(pendingBill.customer, pendingBill.items);
 
         if (editOriginalCustomer && editOriginalCustomer !== pendingBill.customer) {
             recalculateCustomerLedger(editOriginalCustomer);
@@ -2469,6 +2893,7 @@ function commitPendingBillToDatabase() {
         cloudCustomers[pendingBill.customer].balance = pendingBill.remaining;
 
         queueDatabaseWrite('nwh/customers/' + pendingBill.customer, 'set', cloudCustomers[pendingBill.customer]);
+        saveCustomerCustomRates(pendingBill.customer, pendingBill.items);
         queueDatabaseWrite('nwh/bills/' + realBillKey, 'set', pendingBill);
 
         cloudNextInvoice = (parseInt(cloudNextInvoice, 10) || 1001) + 1;
@@ -2779,11 +3204,25 @@ function showCustDetail(name) {
         });
     }
 
+    let custRatesHtml = '';
+    const custRates = getAllCustomerRatesSummary(name);
+    if (custRates.length > 0) {
+        custRatesHtml = `<div class="sec-div">Customer's Last Agreed Rates</div><div style="max-height:130px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:4px 10px;">`;
+        custRates.slice(-10).reverse().forEach(r => {
+            custRatesHtml += `<div class="d-row" style="font-size:0.78rem;padding:5px 0;">
+                <span class="d-label">${escapeHtmlAttr(r.name)}</span>
+                <span class="d-val" style="color:var(--green);">NRS ${Math.round(r.rate).toLocaleString('en-IN')}</span>
+            </div>`;
+        });
+        custRatesHtml += `</div>`;
+    }
+
     document.getElementById('modal-title').innerText = `👤 ${name}`;
     document.getElementById('modal-body').innerHTML = `
         <div class="d-row"><span class="d-label">📞 Phone</span><span class="d-val">${escapeHtmlAttr(cu.phone || '—')}</span></div>
         <div class="d-row"><span class="d-label">📍 Address</span><span class="d-val">${escapeHtmlAttr(cu.address || '—')}</span></div>
         <div class="d-row" style="font-size:.92rem;font-weight:700"><span class="d-label" style="color:${baki > 0 ? 'var(--red)' : 'var(--green)'}">🔴 Total Baki</span><span class="d-val" style="color:${baki > 0 ? 'var(--red)' : 'var(--green)'}">NRS ${baki.toLocaleString('en-IN')}</span></div>
+        ${custRatesHtml}
         ${custPaymentsHtml}
         <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:12px; border-color:var(--accent); color:var(--accent);" onclick="showLedgerStatement('${safeName}')">📜 View Statement of Account</button>
         <button class="btn btn-ghost" style="width:100%; justify-content:center; margin-top:8px;" onclick="openLedgerAdjustmentModal('${safeName}')">⚖️ Adjust / Fix Legacy Baki</button>
