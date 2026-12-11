@@ -1154,3 +1154,219 @@ window.onload = async function() {
     if (typeof _v46Onload === 'function') await _v46Onload();
     v47InjectUI();
 };
+// ============================================================
+// v47.1 UI TWEAKS: HORIZONTAL KEYBOARD BAR + NO CATALOG/CHIP RATES
+// ============================================================
+
+function v47PositionSuggestionBarAboveKeyboard() {
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar || bar.style.display === 'none') return;
+    if (window.visualViewport) {
+        const vv = window.visualViewport;
+        const keyboardOffset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+        bar.style.bottom = keyboardOffset + 'px';
+    } else {
+        bar.style.bottom = '0px';
+    }
+}
+
+function v47ApplyCleanBarAndCatalogTweaks() {
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing System v47.1';
+
+    if (!document.getElementById('v47-compact-bar-style')) {
+        const style = document.createElement('style');
+        style.id = 'v47-compact-bar-style';
+        style.textContent = `
+            .suggestion-bar {
+                flex-wrap: nowrap !important;
+                overflow-x: auto !important;
+                overflow-y: hidden !important;
+                align-items: center !important;
+                padding: 8px 10px !important;
+                gap: 7px !important;
+                max-height: 54px !important;
+                -webkit-overflow-scrolling: touch;
+                box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.25);
+            }
+            .suggestion-bar .s-btn {
+                flex: 0 0 auto !important;
+                padding: 7px 12px !important;
+                font-size: 0.8rem !important;
+                line-height: 1.2 !important;
+            }
+            .suggestion-bar .cat-filters {
+                display: inline-flex !important;
+                align-items: center !important;
+                width: auto !important;
+                margin-bottom: 0 !important;
+                padding-right: 8px !important;
+                border-right: 1px solid rgba(255, 255, 255, 0.2);
+                flex: 0 0 auto !important;
+                overflow: visible !important;
+            }
+            #new-item-rate-input {
+                display: none !important;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
+    if (window.visualViewport && !window._v47VVBound) {
+        window._v47VVBound = true;
+        window.visualViewport.addEventListener('resize', v47PositionSuggestionBarAboveKeyboard);
+        window.visualViewport.addEventListener('scroll', v47PositionSuggestionBarAboveKeyboard);
+    }
+
+    renderInventoryCatalog();
+    buildCategoryFilters();
+}
+
+// Keep category filter chips swipeable horizontally without blocking touch scroll
+buildCategoryFilters = function() {
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar) return;
+    const catalog = getNormalizedCatalog();
+    const categories = new Set();
+    catalog.forEach(it => { if (it.category) categories.add(it.category); });
+
+    let filterHtml = '';
+    if (categories.size > 0) {
+        filterHtml = `<div class="cat-filters">
+            <button class="cat-chip ${activeCatFilter === '' ? 'active' : ''}" onmousedown="event.preventDefault()" onclick="setCategoryFilter('', event)">All</button>`;
+        categories.forEach(cat => {
+            filterHtml += `<button class="cat-chip ${activeCatFilter === cat ? 'active' : ''}" onmousedown="event.preventDefault()" onclick="setCategoryFilter('${escapeJsStr(cat)}', event)">${escapeHtmlAttr(cat)}</button>`;
+        });
+        filterHtml += `</div>`;
+    }
+    bar.dataset.filters = filterHtml;
+};
+
+// Remove Rate column from Item Catalog table
+renderInventoryCatalog = function() {
+    const container = document.getElementById('catalog-list-container');
+    if (!container) return;
+    const catalog = getNormalizedCatalog();
+    if (catalog.length === 0) {
+        container.innerHTML = `<div class="empty-state">No items in catalog.<br><br><button class="btn btn-green btn-sm" onclick="recoverCatalogFromBillHistory(false)">🔄 Recover from Bill History</button></div>`;
+        return;
+    }
+    let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Action</th></tr></thead><tbody>`;
+    catalog.forEach((it) => {
+        html += `<tr>
+            <td><strong>${escapeHtmlAttr(it.name)}</strong>${it.category ? `<br><span style="font-size:10px;color:var(--text3)">${escapeHtmlAttr(it.category)}</span>` : ''}</td>
+            <td>${escapeHtmlAttr(it.code || '—')}</td>
+            <td><button class="btn btn-red btn-sm" onclick="deleteCatalogItem('${escapeJsStr(it.name)}')">🗑️</button></td>
+        </tr>`;
+    });
+    html += `</tbody></table>`;
+    container.innerHTML = html;
+};
+
+// Only remember a specific customer's own past rate (never pull generic catalog rate)
+getCustomerItemRate = function(custName, itemDesc) {
+    const descClean = (itemDesc || '').trim();
+    if (!descClean) return { rate: '', source: '' };
+    const descLower = descClean.toLowerCase();
+    const rateKey = sanitizeCustomerKey(descClean).toLowerCase();
+    const matchedCust = findMatchedCustomerKey(custName) || ((custName || '').trim() !== 'Walk-in Customer' ? (custName || '').trim() : null);
+
+    if (matchedCust) {
+        const cu = cloudCustomers[matchedCust];
+        if (cu && cu.customRates && cu.customRates[rateKey] !== undefined && cu.customRates[rateKey] !== '') {
+            return { rate: String(cu.customRates[rateKey]), source: 'customer' };
+        }
+        const custLower = matchedCust.toLowerCase();
+        for (let i = allBills.length - 1; i >= 0; i--) {
+            const b = allBills[i];
+            if (!b || !b.customer || b.customer.toLowerCase() !== custLower) continue;
+            if (!Array.isArray(b.items)) continue;
+            for (let j = b.items.length - 1; j >= 0; j--) {
+                const it = b.items[j];
+                if (it && (it.desc || '').trim().toLowerCase() === descLower) {
+                    const r = parseFloat(it.rate) || 0;
+                    if (r > 0) return { rate: String(r), source: 'customer' };
+                }
+            }
+        }
+    }
+    return { rate: '', source: '' };
+};
+
+// Single horizontal row above keyboard with NO rates displayed
+updateSuggestions = function(target) {
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar) return;
+
+    const query = (target.value || '').trim().toLowerCase();
+    const isCustomerField = (target.id === 'customer-name' || target.id === 'slip-customer');
+
+    if (isCustomerField) {
+        bar.innerHTML = '';
+        const custNames = Object.keys(cloudCustomers || {});
+        const filtered = query
+            ? custNames.filter(n => n.toLowerCase().includes(query) || String(cloudCustomers[n]?.phone || '').includes(query))
+            : custNames;
+        if (filtered.length === 0) { bar.style.display = 'none'; return; }
+
+        filtered.slice(0, 25).forEach(name => {
+            const btn = document.createElement('button');
+            btn.className = 's-btn';
+            const baki = getCustomerTrueBalance(name);
+            btn.innerHTML = `<span>${escapeHtmlAttr(name)}</span>${baki > 0 ? `<small>Due: ${baki}</small>` : ''}`;
+            btn.onmousedown = (e) => e.preventDefault();
+            btn.onclick = () => {
+                target.value = name;
+                triggerCustomerAutoFill();
+                bar.style.display = 'none';
+                autoSaveState();
+            };
+            bar.appendChild(btn);
+        });
+        bar.scrollLeft = 0;
+        bar.style.display = 'flex';
+        v47PositionSuggestionBarAboveKeyboard();
+    } else {
+        bar.innerHTML = bar.dataset.filters || '';
+
+        let catItems = getNormalizedCatalog();
+        if (activeCatFilter) {
+            catItems = catItems.filter(it => it.category === activeCatFilter);
+        }
+
+        const filtered = query
+            ? catItems.filter(it => it.name.toLowerCase().includes(query) || (it.code && it.code.toLowerCase().includes(query)))
+            : catItems;
+
+        if (filtered.length === 0 && !activeCatFilter) { bar.style.display = 'none'; return; }
+
+        filtered.slice(0, 25).forEach(it => {
+            const btn = document.createElement('button');
+            btn.className = 's-btn';
+            btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${it.code ? `<small>${escapeHtmlAttr(it.code)}</small>` : ''}`;
+            btn.onmousedown = (e) => e.preventDefault();
+            btn.onclick = () => {
+                target.value = it.name;
+                if (target.classList.contains('item-desc')) {
+                    const row = target.closest('tr');
+                    const rateInp = row ? row.querySelector('.rate') : null;
+                    if (rateInp) rateInp.dataset.manualRate = 'false';
+                    checkAndAutoFillRate(target, true);
+                }
+                if (target.classList.contains('poka-desc-inp')) syncPokaCountValue();
+                bar.style.display = 'none';
+                autoSaveState();
+            };
+            bar.appendChild(btn);
+        });
+        bar.scrollLeft = 0;
+        bar.style.display = 'flex';
+        v47PositionSuggestionBarAboveKeyboard();
+    }
+};
+
+const _v47BaseInjectUI = v47InjectUI;
+v47InjectUI = function() {
+    _v47BaseInjectUI();
+    v47ApplyCleanBarAndCatalogTweaks();
+};
