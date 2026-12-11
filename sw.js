@@ -1,8 +1,9 @@
-const CACHE_NAME = 'rkp-billing-cache-v46';
+const CACHE_NAME = 'rkp-billing-cache-v47';
 const urlsToCache = [
   '/',
   '/index.html',
   '/app.js',
+  '/v47-upgrades.js',
   '/manifest.json'
 ];
 
