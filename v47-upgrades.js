@@ -1,5 +1,6 @@
 // ============================================================
-// RABI KAPADA PASAL - v47.0 UPGRADES MODULE (LOADS AFTER app.js)
+// RABI KAPADA PASAL - v47.3 MERGED UPGRADES MODULE
+// (Requires app.js v46.1 loaded immediately before this file)
 // ============================================================
 
 const V47_CACHE_DB = 'RabiKapadaCache_v47';
@@ -14,11 +15,10 @@ let v47LedgerLimit = 50;
 let v47LedgerDueOnly = true;
 let v47LedgerSort = 'baki'; // 'baki' | 'name'
 let v47PreviewReadOnlyBill = null;
-let v47NormalPreviewFooterHTML = '';
 let v47AutoSigEnabled = safeGetLocal(V47_AUTOSIG_KEY) !== '0';
 
 // ============================================================
-// 1. INSTANT STARTUP READ-CACHE (INDEXEDDB)
+// 1. INSTANT STARTUP READ-CACHE (INDEXEDDB - SAFE AGAINST EMPTY WIPES)
 // ============================================================
 function v47OpenCacheDB() {
     return new Promise((resolve) => {
@@ -41,16 +41,29 @@ function v47ScheduleSnapshotSave() {
     v47SnapshotSaveTimer = setTimeout(async () => {
         const d = await v47OpenCacheDB();
         if (!d) return;
-        const payload = {
-            id: 'main',
-            savedAt: Date.now(),
-            nextInvoiceNumber: cloudNextInvoice,
-            customers: cloudCustomers || {},
-            bills: Array.from(allBillsMap.values()),
-            pokas: Array.from(allPokasMap.values()),
-            inventory: inventoryList || []
-        };
         try {
+            const existingSnap = await new Promise((resolve) => {
+                try {
+                    const rtx = d.transaction(V47_CACHE_STORE, 'readonly');
+                    const rreq = rtx.objectStore(V47_CACHE_STORE).get('main');
+                    rreq.onsuccess = () => resolve(rreq.result || null);
+                    rreq.onerror = () => resolve(null);
+                } catch (e) { resolve(null); }
+            });
+
+            const safeInventory = (inventoryLoadedFromCloud || (inventoryList && inventoryList.length > 0))
+                ? (inventoryList || [])
+                : (existingSnap && Array.isArray(existingSnap.inventory) ? existingSnap.inventory : []);
+
+            const payload = {
+                id: 'main',
+                savedAt: Date.now(),
+                nextInvoiceNumber: cloudNextInvoice,
+                customers: cloudCustomers || {},
+                bills: Array.from(allBillsMap.values()),
+                pokas: Array.from(allPokasMap.values()),
+                inventory: safeInventory
+            };
             const tx = d.transaction(V47_CACHE_STORE, 'readwrite');
             tx.objectStore(V47_CACHE_STORE).put(payload);
         } catch (e) {}
@@ -66,7 +79,6 @@ async function v47LoadSnapshotCache() {
             const req = tx.objectStore(V47_CACHE_STORE).get('main');
             req.onsuccess = () => {
                 const snap = req.result;
-                // Only apply cache if Firebase hasn't already populated memory
                 if (snap && allBillsMap.size === 0 && Object.keys(cloudCustomers || {}).length === 0) {
                     if (snap.customers) cloudCustomers = snap.customers;
                     if (Array.isArray(snap.bills)) {
@@ -75,7 +87,7 @@ async function v47LoadSnapshotCache() {
                     if (Array.isArray(snap.pokas)) {
                         snap.pokas.forEach(p => { if (p && p.key) allPokasMap.set(p.key, p); });
                     }
-                    if (Array.isArray(snap.inventory) && !inventoryLoadedFromCloud) {
+                    if (Array.isArray(snap.inventory) && snap.inventory.length > 0 && !inventoryLoadedFromCloud && inventoryList.length === 0) {
                         inventoryList = snap.inventory;
                         renderInventory();
                         renderInventoryCatalog();
@@ -180,9 +192,7 @@ function v47RetryFailedWrites() {
     const failed = v47GetFailedWrites();
     if (!failed.length) { closeModal('v47-failed-modal'); return; }
     safeSetLocal('nwh_failed_writes', '[]');
-    failed.forEach(item => {
-        queueDatabaseWrite(item.path, item.method, item.data);
-    });
+    failed.forEach(item => queueDatabaseWrite(item.path, item.method, item.data));
     updateSyncBadge();
     closeModal('v47-failed-modal');
     alert(`🔄 Re-queued ${failed.length} write(s) for sync.`);
@@ -196,7 +206,452 @@ function v47ClearFailedWrites() {
 }
 
 // ============================================================
-// 4. SAVED AUTO-SIGNATURE + READ-ONLY BILL PREVIEW
+// 4. CRASH-PROOF KEYED CATALOG (NO RATES IN CATALOG)
+// ============================================================
+function v47MakeCatalogKey(name) {
+    const clean = sanitizeCustomerKey(name).toLowerCase().replace(/\s+/g, '_');
+    return clean ? 'it_' + clean.slice(0, 120) : 'it_' + Date.now();
+}
+
+renderInventoryCatalog = function() {
+    const container = document.getElementById('catalog-list-container');
+    if (!container) return;
+    const catalog = getNormalizedCatalog();
+    if (catalog.length === 0) {
+        container.innerHTML = `<div class="empty-state">No items in catalog.<br><br><button class="btn btn-green btn-sm" onclick="recoverCatalogFromBillHistory(false)">🔄 Recover from Bill History</button></div>`;
+        return;
+    }
+    let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Action</th></tr></thead><tbody>`;
+    catalog.forEach((it) => {
+        html += `<tr>
+            <td><strong>${escapeHtmlAttr(it.name)}</strong>${it.category ? `<br><span style="font-size:10px;color:var(--text3)">${escapeHtmlAttr(it.category)}</span>` : ''}</td>
+            <td>${escapeHtmlAttr(it.code || '—')}</td>
+            <td><button class="btn btn-red btn-sm" onclick="deleteCatalogItem('${escapeJsStr(it.name)}')">🗑️</button></td>
+        </tr>`;
+    });
+    html += `</tbody></table>`;
+    container.innerHTML = html;
+    if (inventoryList && inventoryList.length > 0) v47ScheduleSnapshotSave();
+};
+
+addItemToCatalogFromUI = function() {
+    const name = (document.getElementById('new-item-catalog-input')?.value || '').trim();
+    const code = (document.getElementById('new-item-code-input')?.value || '').trim();
+    const cat = (document.getElementById('new-item-cat-input')?.value || '').trim();
+
+    if (!name) { alert("Garment description is required"); return; }
+
+    const target = name.toLowerCase();
+    const newItem = { name, code, rate: '', category: cat };
+    const idx = (inventoryList || []).findIndex(raw => {
+        const norm = normalizeCatalogItem(raw);
+        return norm && norm.name.toLowerCase() === target;
+    });
+    if (idx >= 0) inventoryList[idx] = newItem;
+    else inventoryList.push(newItem);
+
+    safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+    renderInventory();
+    renderInventoryCatalog();
+    buildCategoryFilters();
+
+    const itemKey = v47MakeCatalogKey(name);
+    queueDatabaseWrite('nwh/inventory/' + itemKey, 'set', newItem);
+    v47ScheduleSnapshotSave();
+
+    document.getElementById('new-item-catalog-input').value = '';
+    document.getElementById('new-item-code-input').value = '';
+    if (document.getElementById('new-item-rate-input')) document.getElementById('new-item-rate-input').value = '';
+    document.getElementById('new-item-cat-input').value = '';
+
+    alert("✅ Saved to catalog");
+};
+
+saveNewItems = function(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+
+    const updates = {};
+    const catalog = getNormalizedCatalog();
+    const catalogNames = new Set(catalog.map(c => c.name.toLowerCase()));
+
+    items.forEach(it => {
+        const desc = (it.desc || '').trim();
+        if (desc && desc.toLowerCase() !== 'item' && !catalogNames.has(desc.toLowerCase())) {
+            const newItem = { name: desc, code: (it.code || '').trim(), rate: '', category: '' };
+            inventoryList.push(newItem);
+            catalogNames.add(desc.toLowerCase());
+            updates[v47MakeCatalogKey(desc)] = newItem;
+        }
+    });
+
+    if (Object.keys(updates).length > 0) {
+        safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+        renderInventory();
+        renderInventoryCatalog();
+        buildCategoryFilters();
+        queueDatabaseWrite('nwh/inventory', 'update', updates);
+        v47ScheduleSnapshotSave();
+    }
+};
+
+recoverCatalogFromBillHistory = function(silent = false) {
+    if (!Array.isArray(allBills) || allBills.length === 0) {
+        if (!silent) alert("⚠️ No bills loaded yet. Wait for '🟢 Synced' and tap again.");
+        return;
+    }
+
+    const mergedMap = new Map();
+    allBills.forEach(b => {
+        if (!b || !Array.isArray(b.items)) return;
+        b.items.forEach(it => {
+            const desc = (it.desc || '').trim();
+            if (!desc || desc.toLowerCase() === 'item') return;
+            const key = desc.toLowerCase();
+            const prev = mergedMap.get(key) || { name: desc, code: '', rate: '', category: '' };
+            mergedMap.set(key, {
+                name: desc,
+                code: (it.code || '').trim() || prev.code,
+                rate: '',
+                category: prev.category
+            });
+        });
+    });
+
+    let existingCount = 0;
+    getNormalizedCatalog().forEach(it => {
+        existingCount++;
+        const key = it.name.toLowerCase();
+        const prev = mergedMap.get(key);
+        mergedMap.set(key, {
+            name: it.name,
+            code: it.code || (prev ? prev.code : ''),
+            rate: '',
+            category: it.category || (prev ? prev.category : '')
+        });
+    });
+
+    const recoveredList = Array.from(mergedMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const newlyAdded = Math.max(0, recoveredList.length - existingCount);
+
+    const keyedObj = {};
+    recoveredList.forEach(it => { keyedObj[v47MakeCatalogKey(it.name)] = it; });
+
+    inventoryList = recoveredList;
+    inventoryLoadedFromCloud = true;
+    safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+    renderInventory();
+    renderInventoryCatalog();
+    buildCategoryFilters();
+    queueDatabaseWrite('nwh/inventory', 'set', keyedObj);
+    v47ScheduleSnapshotSave();
+
+    if (!silent) {
+        alert(`✅ Catalog recovered!\n• Total items now: ${recoveredList.length}\n• Restored from past bills: ${newlyAdded}`);
+    }
+};
+
+deleteCatalogItem = function(itemName) {
+    if (!itemName) return;
+    if (fbReady && !inventoryLoadedFromCloud) {
+        alert("⏳ Please wait a second for cloud sync to finish before deleting.");
+        return;
+    }
+    if (confirm(`Delete "${itemName}" from catalog?`)) {
+        const target = itemName.toLowerCase();
+        inventoryList = getNormalizedCatalog().filter(it => it.name.toLowerCase() !== target);
+        const keyedObj = {};
+        inventoryList.forEach(it => { keyedObj[v47MakeCatalogKey(it.name)] = it; });
+
+        safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
+        renderInventory();
+        renderInventoryCatalog();
+        buildCategoryFilters();
+        queueDatabaseWrite('nwh/inventory', 'set', Object.keys(keyedObj).length > 0 ? keyedObj : null);
+        v47ScheduleSnapshotSave();
+    }
+};
+
+// ============================================================
+// 5. BLANK RATE BOXES + TAP-TO-FILL CUSTOMER RATE HINTS + HORIZONTAL BAR
+// ============================================================
+function v47PositionSuggestionBarAboveKeyboard() {
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar || bar.style.display === 'none') return;
+    if (window.visualViewport) {
+        const vv = window.visualViewport;
+        const keyboardOffset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+        bar.style.bottom = keyboardOffset + 'px';
+    } else {
+        bar.style.bottom = '0px';
+    }
+}
+
+function v47FormatShortDate(isoStr) {
+    if (!isoStr || typeof isoStr !== 'string') return '';
+    const p = isoStr.split('-').map(Number);
+    if (p.length !== 3 || isNaN(p[0]) || isNaN(p[1]) || isNaN(p[2])) return isoStr;
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${p[2]} ${months[p[1] - 1] || ''}`.trim();
+}
+
+function v47GetCustomerRateHistory(custName, itemDesc) {
+    const descClean = (itemDesc || '').trim();
+    const rawCust = (custName || '').trim();
+    if (!descClean || !rawCust || rawCust.toLowerCase() === 'walk-in customer') return [];
+
+    const descLower = descClean.toLowerCase();
+    const matchedCust = findMatchedCustomerKey(rawCust) || rawCust;
+    const custLower = matchedCust.toLowerCase();
+
+    const seenRates = new Set();
+    const history = [];
+
+    for (let i = allBills.length - 1; i >= 0; i--) {
+        const b = allBills[i];
+        if (!b || !b.customer || b.customer.toLowerCase() !== custLower) continue;
+        if (!Array.isArray(b.items)) continue;
+        for (let j = b.items.length - 1; j >= 0; j--) {
+            const it = b.items[j];
+            if (it && (it.desc || '').trim().toLowerCase() === descLower) {
+                const rNum = Math.round(parseFloat(it.rate) || 0);
+                if (rNum > 0 && !seenRates.has(rNum)) {
+                    seenRates.add(rNum);
+                    history.push({
+                        rate: String(rNum),
+                        date: v47FormatShortDate(b.date || ''),
+                        inv: b.invoiceNum ? `#${b.invoiceNum}` : ''
+                    });
+                    if (history.length >= 4) return history;
+                }
+            }
+        }
+    }
+
+    const cu = cloudCustomers[matchedCust];
+    const rateKey = sanitizeCustomerKey(descClean).toLowerCase();
+    if (history.length === 0 && cu && cu.customRates && cu.customRates[rateKey]) {
+        const rNum = Math.round(parseFloat(cu.customRates[rateKey]) || 0);
+        if (rNum > 0) history.push({ rate: String(rNum), date: '', inv: '' });
+    }
+
+    return history;
+}
+
+// Keep getCustomerItemRate strictly customer-only (never generic catalog rate)
+getCustomerItemRate = function(custName, itemDesc) {
+    const hist = v47GetCustomerRateHistory(custName, itemDesc);
+    if (hist.length > 0) return { rate: hist[0].rate, source: 'customer' };
+    return { rate: '', source: '' };
+};
+
+function v47UpdateRowRateHint(row) {
+    if (!row) return;
+    const desc = (row.querySelector('.item-desc')?.value || '').trim();
+    const rateInp = row.querySelector('.rate');
+    if (!rateInp) return;
+
+    const currentCust = (document.getElementById('customer-name')?.value || '').trim();
+    const history = v47GetCustomerRateHistory(currentCust, desc);
+
+    if (rateInp.dataset.autoRate === 'true') {
+        rateInp.value = '';
+        rateInp.dataset.autoRate = 'false';
+        rateInp.style.color = '';
+        calc();
+    }
+
+    if (history.length > 0) {
+        const lastRate = history[0].rate;
+        rateInp.placeholder = lastRate.length <= 3 ? `Last:${lastRate}` : `L:${lastRate}`;
+        rateInp.classList.add('v47-has-rate-hint');
+    } else {
+        rateInp.placeholder = '0';
+        rateInp.classList.remove('v47-has-rate-hint');
+    }
+}
+
+function v47RefreshAllRateHints() {
+    document.querySelectorAll('#invoice-items tr').forEach(r => v47UpdateRowRateHint(r));
+}
+
+// Never auto-fill Rate; only fill item code and show customer's last rate hint
+checkAndAutoFillRate = function(inputElement) {
+    const row = inputElement ? inputElement.closest('tr') : null;
+    if (!row) return;
+    const desc = (inputElement.value || '').trim();
+    if (desc) {
+        const codeInp = row.querySelector('.item-code');
+        const catalog = getNormalizedCatalog();
+        const matched = catalog.find(c => c.name.toLowerCase() === desc.toLowerCase());
+        if (matched && matched.code && codeInp && !codeInp.value) {
+            codeInp.value = matched.code;
+        }
+    }
+    v47UpdateRowRateHint(row);
+};
+
+const _v46TriggerAutoFill = triggerCustomerAutoFill;
+triggerCustomerAutoFill = function() {
+    _v46TriggerAutoFill();
+    v47RefreshAllRateHints();
+};
+
+buildCategoryFilters = function() {
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar) return;
+    const catalog = getNormalizedCatalog();
+    const categories = new Set();
+    catalog.forEach(it => { if (it.category) categories.add(it.category); });
+
+    let filterHtml = '';
+    if (categories.size > 0) {
+        filterHtml = `<div class="cat-filters">
+            <button class="cat-chip ${activeCatFilter === '' ? 'active' : ''}" onmousedown="event.preventDefault()" onclick="setCategoryFilter('', event)">All</button>`;
+        categories.forEach(cat => {
+            filterHtml += `<button class="cat-chip ${activeCatFilter === cat ? 'active' : ''}" onmousedown="event.preventDefault()" onclick="setCategoryFilter('${escapeJsStr(cat)}', event)">${escapeHtmlAttr(cat)}</button>`;
+        });
+        filterHtml += `</div>`;
+    }
+    bar.dataset.filters = filterHtml;
+};
+
+initSuggestionBar = function() {
+    if (suggestionListenersBound) return;
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar) return;
+    suggestionListenersBound = true;
+
+    const isSuggestInput = (el) => el && el.tagName === 'INPUT' && (
+        el.id === 'customer-name' || el.id === 'slip-customer' ||
+        el.classList.contains('item-desc') || el.classList.contains('poka-desc-inp') ||
+        el.classList.contains('rate')
+    );
+
+    document.addEventListener('focusin', (e) => {
+        if (isSuggestInput(e.target)) updateSuggestions(e.target);
+        else bar.style.display = 'none';
+    });
+    document.addEventListener('input', (e) => {
+        if (isSuggestInput(e.target)) updateSuggestions(e.target);
+    });
+    document.addEventListener('focusout', () => {
+        setTimeout(() => {
+            if (!document.activeElement || !isSuggestInput(document.activeElement)) {
+                bar.style.display = 'none';
+            }
+        }, 180);
+    });
+};
+
+updateSuggestions = function(target) {
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar) return;
+
+    // 1. Rate input: show tap-to-fill previous rates for THIS customer only
+    if (target && target.classList && target.classList.contains('rate')) {
+        const row = target.closest('tr');
+        const desc = (row?.querySelector('.item-desc')?.value || '').trim();
+        const currentCust = (document.getElementById('customer-name')?.value || '').trim();
+        const history = v47GetCustomerRateHistory(currentCust, desc);
+
+        if (history.length === 0) {
+            bar.style.display = 'none';
+            return;
+        }
+
+        bar.innerHTML = `<span style="color:#94a3b8;font-size:0.72rem;font-weight:700;white-space:nowrap;flex:0 0 auto;padding-right:4px;">Last rates:</span>`;
+        history.forEach((entry, idx) => {
+            const btn = document.createElement('button');
+            btn.className = 's-btn';
+            if (idx === 0) {
+                btn.style.borderColor = '#34d399';
+                btn.style.background = 'rgba(16, 185, 129, 0.22)';
+            }
+            const meta = [entry.date, entry.inv].filter(Boolean).join(' • ');
+            btn.innerHTML = `<span style="color:${idx === 0 ? '#6ee7b7' : '#fff'};">${idx === 0 ? '★ ' : ''}Rs.${escapeHtmlAttr(entry.rate)}</span>${meta ? `<small>${escapeHtmlAttr(meta)}</small>` : ''}`;
+            btn.onmousedown = (e) => e.preventDefault();
+            btn.onclick = () => {
+                target.value = entry.rate;
+                manualRateOverride(target);
+                throttledAutoSave();
+                bar.style.display = 'none';
+            };
+            bar.appendChild(btn);
+        });
+
+        bar.scrollLeft = 0;
+        bar.style.display = 'flex';
+        v47PositionSuggestionBarAboveKeyboard();
+        return;
+    }
+
+    const query = (target.value || '').trim().toLowerCase();
+    const isCustomerField = (target.id === 'customer-name' || target.id === 'slip-customer');
+
+    // 2. Customer input: horizontal customer chips
+    if (isCustomerField) {
+        bar.innerHTML = '';
+        const custNames = Object.keys(cloudCustomers || {});
+        const filtered = query
+            ? custNames.filter(n => n.toLowerCase().includes(query) || String(cloudCustomers[n]?.phone || '').includes(query))
+            : custNames;
+        if (filtered.length === 0) { bar.style.display = 'none'; return; }
+
+        filtered.slice(0, 25).forEach(name => {
+            const btn = document.createElement('button');
+            btn.className = 's-btn';
+            const baki = getCustomerTrueBalance(name);
+            btn.innerHTML = `<span>${escapeHtmlAttr(name)}</span>${baki > 0 ? `<small>Due: ${baki}</small>` : ''}`;
+            btn.onmousedown = (e) => e.preventDefault();
+            btn.onclick = () => {
+                target.value = name;
+                triggerCustomerAutoFill();
+                bar.style.display = 'none';
+                autoSaveState();
+            };
+            bar.appendChild(btn);
+        });
+        bar.scrollLeft = 0;
+        bar.style.display = 'flex';
+        v47PositionSuggestionBarAboveKeyboard();
+        return;
+    }
+
+    // 3. Garment input: horizontal chips with NO rates shown
+    bar.innerHTML = bar.dataset.filters || '';
+
+    let catItems = getNormalizedCatalog();
+    if (activeCatFilter) {
+        catItems = catItems.filter(it => it.category === activeCatFilter);
+    }
+
+    const filtered = query
+        ? catItems.filter(it => it.name.toLowerCase().includes(query) || (it.code && it.code.toLowerCase().includes(query)))
+        : catItems;
+
+    if (filtered.length === 0 && !activeCatFilter) { bar.style.display = 'none'; return; }
+
+    filtered.slice(0, 25).forEach(it => {
+        const btn = document.createElement('button');
+        btn.className = 's-btn';
+        btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${it.code ? `<small>${escapeHtmlAttr(it.code)}</small>` : ''}`;
+        btn.onmousedown = (e) => e.preventDefault();
+        btn.onclick = () => {
+            target.value = it.name;
+            if (target.classList.contains('item-desc')) checkAndAutoFillRate(target);
+            if (target.classList.contains('poka-desc-inp')) syncPokaCountValue();
+            bar.style.display = 'none';
+            autoSaveState();
+        };
+        bar.appendChild(btn);
+    });
+    bar.scrollLeft = 0;
+    bar.style.display = 'flex';
+    v47PositionSuggestionBarAboveKeyboard();
+};
+
+// ============================================================
+// 6. SAVED AUTO-SIGNATURE + READ-ONLY BILL PREVIEW
 // ============================================================
 function v47GetSavedSig() {
     return safeGetLocal(V47_SIG_KEY) || '';
@@ -244,8 +699,6 @@ clearSignature = function() {
     if (signBtn) signBtn.innerText = '✏️ Tap to Sign';
 };
 
-// Override generatePreviewHTML so Subtotal always comes from bill.items (accurate for old bills!)
-// and Auto-Signature stamps cleanly
 generatePreviewHTML = function(bill) {
     let rowsHtml = '';
     let computedItemsSub = 0;
@@ -391,8 +844,6 @@ generatePreviewHTML = function(bill) {
 function v47SetPreviewFooterMode(readOnly) {
     const footer = document.querySelector('#preview-modal .modal-footer');
     if (!footer) return;
-    if (!v47NormalPreviewFooterHTML) v47NormalPreviewFooterHTML = footer.innerHTML;
-
     const autoSigLabel = v47AutoSigEnabled ? '✍️ Auto-Sign: ON' : '✍️ Auto-Sign: OFF';
 
     if (readOnly) {
@@ -465,7 +916,6 @@ function v47ExportReadOnlyBill(mode) {
     }
 }
 
-// Override commitPendingBillToDatabase to enforce safe Invoice # + Firebase transaction
 const _v46CommitBill = commitPendingBillToDatabase;
 commitPendingBillToDatabase = function() {
     if (!pendingBill) return;
@@ -488,7 +938,7 @@ commitPendingBillToDatabase = function() {
 };
 
 // ============================================================
-// 5. FAST PAGINATION (HISTORY) + DUE-ONLY / SORT (LEDGER)
+// 7. FAST PAGINATION (HISTORY) + DUE-ONLY / SORT (LEDGER)
 // ============================================================
 filterHistory = function() {
     v47HistoryLimit = 50;
@@ -616,7 +1066,6 @@ renderLedger = function(resetLimit = false) {
     const q = (document.getElementById('ledger-search')?.value || '').trim().toLowerCase();
     let visible = records;
     if (q) {
-        // When actively searching, search across ALL customers even if Due Only is on
         visible = records.filter(r => r.name.toLowerCase().includes(q) || r.phone.toLowerCase().includes(q));
     } else if (v47LedgerDueOnly) {
         visible = records.filter(r => r.baki > 0);
@@ -660,7 +1109,7 @@ renderLedger = function(resetLimit = false) {
 };
 
 // ============================================================
-// 6. ENHANCED BILL DETAIL & CUSTOMER DETAIL (NEW BILL / EDIT / MERGE)
+// 8. ENHANCED BILL DETAIL & CUSTOMER DETAIL (NEW BILL / EDIT / MERGE)
 // ============================================================
 const _v46ShowBillDetail = showBillDetail;
 showBillDetail = function(key) {
@@ -841,7 +1290,7 @@ function v47ConfirmMergeCustomer() {
 }
 
 // ============================================================
-// 7. KEYBOARD ENTER / NEXT FLOW IN INVOICE ITEMS TABLE
+// 9. KEYBOARD ENTER / NEXT FLOW IN INVOICE ITEMS TABLE
 // ============================================================
 function v47InitKeyboardFlow() {
     const tbody = document.getElementById('invoice-items');
@@ -878,11 +1327,12 @@ addRow = function(desc = '', qty = '', rate = '', code = '') {
     const lastRow = document.getElementById('invoice-items')?.lastElementChild;
     if (lastRow) {
         lastRow.querySelectorAll('.item-desc, .qty, .rate').forEach(inp => inp.setAttribute('enterkeyhint', 'next'));
+        if (desc && !rate) v47UpdateRowRateHint(lastRow);
     }
 };
 
 // ============================================================
-// 8. FULL JSON BACKUP / RESTORE + CSV EXPORTS
+// 10. FULL JSON BACKUP / RESTORE + CSV EXPORTS
 // ============================================================
 function v47OpenBackupModal() {
     const statsEl = document.getElementById('v47-backup-stats');
@@ -895,7 +1345,7 @@ function v47OpenBackupModal() {
 function v47ExportJSONBackup() {
     const data = {
         app: 'Rabi Kapada Pasal Cloud Billing',
-        version: '47.0',
+        version: '47.3',
         exportedAt: new Date().toISOString(),
         nextInvoiceNumber: cloudNextInvoice,
         customers: cloudCustomers || {},
@@ -909,7 +1359,7 @@ function v47ExportJSONBackup() {
             delete copy.key;
             return [k, copy];
         })),
-        inventory: inventoryList || []
+        inventory: getNormalizedCatalog()
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     triggerBlobDownload(blob, `RabiKapada_Backup_${todayStr}.json`);
@@ -929,9 +1379,11 @@ function v47HandleJSONRestore(event) {
             }
             const billCount = data.bills ? Object.keys(data.bills).length : 0;
             const custCount = data.customers ? Object.keys(data.customers).length : 0;
-            const invCount = Array.isArray(data.inventory) ? data.inventory.length : 0;
+            const invArr = Array.isArray(data.inventory)
+                ? data.inventory
+                : (data.inventory && typeof data.inventory === 'object' ? Object.values(data.inventory) : []);
 
-            if (!confirm(`Restore backup from "${file.name}"?\n\n• Bills: ${billCount}\n• Customers: ${custCount}\n• Catalog Items: ${invCount}\n\nThis will overwrite current cloud records with this backup.`)) {
+            if (!confirm(`Restore backup from "${file.name}"?\n\n• Bills: ${billCount}\n• Customers: ${custCount}\n• Catalog Items: ${invArr.length}\n\nThis will overwrite current cloud records with this backup.`)) {
                 return;
             }
 
@@ -949,14 +1401,16 @@ function v47HandleJSONRestore(event) {
                 Object.entries(data.pokas).forEach(([k, p]) => allPokasMap.set(k, { key: k, ...p }));
                 queueDatabaseWrite('nwh/pokas', 'set', data.pokas);
             }
-            if (Array.isArray(data.inventory)) {
-                inventoryList = data.inventory;
+            if (invArr.length > 0) {
+                inventoryList = invArr;
                 inventoryLoadedFromCloud = true;
+                const keyedInv = {};
+                getNormalizedCatalog().forEach(it => { keyedInv[v47MakeCatalogKey(it.name)] = it; });
                 safeSetLocal('nwh_inventory', JSON.stringify(inventoryList));
                 renderInventory();
                 renderInventoryCatalog();
                 buildCategoryFilters();
-                queueDatabaseWrite('nwh/inventory', 'set', inventoryList);
+                queueDatabaseWrite('nwh/inventory', 'set', keyedInv);
             }
             if (data.nextInvoiceNumber) {
                 cloudNextInvoice = parseInt(data.nextInvoiceNumber, 10) || 1001;
@@ -1026,13 +1480,112 @@ function v47ExportLedgerCSV() {
 }
 
 // ============================================================
-// 9. INJECT V47 UI & MODALS + HOOK STARTUP
+// 11. UNIFIED UI, STYLES & MODALS INJECTION + STARTUP HOOKS
 // ============================================================
 function v47InjectUI() {
     const navSub = document.getElementById('nav-sub');
-    if (navSub) navSub.innerText = 'Cloud Billing System v47.0';
+    if (navSub) navSub.innerText = 'Cloud Billing v47.3';
 
-    // Top-bar Backup/Export icon
+    const invCardTitle = document.querySelector('#panel-inventory .card-title');
+    if (invCardTitle) invCardTitle.innerText = '🏷️ Product Catalog';
+
+    if (!document.getElementById('v47-all-styles')) {
+        const style = document.createElement('style');
+        style.id = 'v47-all-styles';
+        style.textContent = `
+            .top-nav {
+                height: auto !important;
+                min-height: 56px !important;
+                padding: 8px 10px !important;
+                gap: 6px !important;
+            }
+            .nav-brand {
+                gap: 8px !important;
+                min-width: 0 !important;
+                flex: 1 1 auto !important;
+            }
+            .nav-logo {
+                width: 32px !important;
+                height: 32px !important;
+                font-size: 16px !important;
+                flex-shrink: 0 !important;
+            }
+            .nav-title {
+                font-size: 0.88rem !important;
+                line-height: 1.15 !important;
+                white-space: nowrap !important;
+                overflow: hidden !important;
+                text-overflow: ellipsis !important;
+            }
+            .nav-sub {
+                font-size: 0.64rem !important;
+                line-height: 1.15 !important;
+                white-space: nowrap !important;
+            }
+            .nav-actions {
+                gap: 5px !important;
+                flex-shrink: 0 !important;
+            }
+            .nav-actions .btn-icon {
+                width: 30px !important;
+                height: 30px !important;
+                font-size: 13px !important;
+            }
+            .nav-actions .lang-btn {
+                padding: 4px 7px !important;
+                font-size: 0.68rem !important;
+            }
+            .nav-actions .sync-badge {
+                padding: 3px 7px !important;
+                font-size: 0.66rem !important;
+                white-space: nowrap !important;
+            }
+            .suggestion-bar {
+                flex-wrap: nowrap !important;
+                overflow-x: auto !important;
+                overflow-y: hidden !important;
+                align-items: center !important;
+                padding: 8px 10px !important;
+                gap: 7px !important;
+                max-height: 54px !important;
+                -webkit-overflow-scrolling: touch;
+                box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.25);
+            }
+            .suggestion-bar .s-btn {
+                flex: 0 0 auto !important;
+                padding: 7px 12px !important;
+                font-size: 0.8rem !important;
+                line-height: 1.2 !important;
+            }
+            .suggestion-bar .cat-filters {
+                display: inline-flex !important;
+                align-items: center !important;
+                width: auto !important;
+                margin-bottom: 0 !important;
+                padding-right: 8px !important;
+                border-right: 1px solid rgba(255, 255, 255, 0.2);
+                flex: 0 0 auto !important;
+                overflow: visible !important;
+            }
+            #new-item-rate-input {
+                display: none !important;
+            }
+            .rate.v47-has-rate-hint::placeholder {
+                color: var(--green) !important;
+                opacity: 0.85 !important;
+                font-size: 0.72rem !important;
+                font-weight: 700 !important;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
+    if (window.visualViewport && !window._v47VVBound) {
+        window._v47VVBound = true;
+        window.visualViewport.addEventListener('resize', v47PositionSuggestionBarAboveKeyboard);
+        window.visualViewport.addEventListener('scroll', v47PositionSuggestionBarAboveKeyboard);
+    }
+
     const navActions = document.querySelector('.nav-actions');
     if (navActions && !document.getElementById('v47-backup-btn')) {
         const bBtn = document.createElement('button');
@@ -1044,7 +1597,6 @@ function v47InjectUI() {
         navActions.insertBefore(bBtn, document.getElementById('dark-btn') || null);
     }
 
-    // Ledger Due-Only / All + Sort controls
     const ledgerBody = document.querySelector('#panel-ledger .card-body');
     if (ledgerBody && !document.getElementById('v47-ledger-controls')) {
         const ctrl = document.createElement('div');
@@ -1062,7 +1614,6 @@ function v47InjectUI() {
         v47UpdateLedgerControlsUI();
     }
 
-    // Inject Modals (Backup, Failed Sync, Edit Customer, Merge Customer)
     if (!document.getElementById('v47-backup-modal')) {
         const modalsHtml = `
         <div class="modal-overlay" id="v47-backup-modal" style="z-index:450;">
@@ -1139,6 +1690,9 @@ function v47InjectUI() {
     v47InitKeyboardFlow();
     document.querySelectorAll('#invoice-items .item-desc, #invoice-items .qty, #invoice-items .rate')
         .forEach(inp => inp.setAttribute('enterkeyhint', 'next'));
+
+    renderInventoryCatalog();
+    buildCategoryFilters();
     updateSyncBadge();
 }
 
@@ -1153,426 +1707,4 @@ const _v46Onload = window.onload;
 window.onload = async function() {
     if (typeof _v46Onload === 'function') await _v46Onload();
     v47InjectUI();
-};
-// ============================================================
-// v47.1 UI TWEAKS: HORIZONTAL KEYBOARD BAR + NO CATALOG/CHIP RATES
-// ============================================================
-
-function v47PositionSuggestionBarAboveKeyboard() {
-    const bar = document.getElementById('suggestion-bar');
-    if (!bar || bar.style.display === 'none') return;
-    if (window.visualViewport) {
-        const vv = window.visualViewport;
-        const keyboardOffset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-        bar.style.bottom = keyboardOffset + 'px';
-    } else {
-        bar.style.bottom = '0px';
-    }
-}
-
-function v47ApplyCleanBarAndCatalogTweaks() {
-    const navSub = document.getElementById('nav-sub');
-    if (navSub) navSub.innerText = 'Cloud Billing System v47.1';
-
-    if (!document.getElementById('v47-compact-bar-style')) {
-        const style = document.createElement('style');
-        style.id = 'v47-compact-bar-style';
-        style.textContent = `
-            .suggestion-bar {
-                flex-wrap: nowrap !important;
-                overflow-x: auto !important;
-                overflow-y: hidden !important;
-                align-items: center !important;
-                padding: 8px 10px !important;
-                gap: 7px !important;
-                max-height: 54px !important;
-                -webkit-overflow-scrolling: touch;
-                box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.25);
-            }
-            .suggestion-bar .s-btn {
-                flex: 0 0 auto !important;
-                padding: 7px 12px !important;
-                font-size: 0.8rem !important;
-                line-height: 1.2 !important;
-            }
-            .suggestion-bar .cat-filters {
-                display: inline-flex !important;
-                align-items: center !important;
-                width: auto !important;
-                margin-bottom: 0 !important;
-                padding-right: 8px !important;
-                border-right: 1px solid rgba(255, 255, 255, 0.2);
-                flex: 0 0 auto !important;
-                overflow: visible !important;
-            }
-            #new-item-rate-input {
-                display: none !important;
-            }
-        `;
-        document.head.appendChild(style);
-    }
-
-    if (window.visualViewport && !window._v47VVBound) {
-        window._v47VVBound = true;
-        window.visualViewport.addEventListener('resize', v47PositionSuggestionBarAboveKeyboard);
-        window.visualViewport.addEventListener('scroll', v47PositionSuggestionBarAboveKeyboard);
-    }
-
-    renderInventoryCatalog();
-    buildCategoryFilters();
-}
-
-// Keep category filter chips swipeable horizontally without blocking touch scroll
-buildCategoryFilters = function() {
-    const bar = document.getElementById('suggestion-bar');
-    if (!bar) return;
-    const catalog = getNormalizedCatalog();
-    const categories = new Set();
-    catalog.forEach(it => { if (it.category) categories.add(it.category); });
-
-    let filterHtml = '';
-    if (categories.size > 0) {
-        filterHtml = `<div class="cat-filters">
-            <button class="cat-chip ${activeCatFilter === '' ? 'active' : ''}" onmousedown="event.preventDefault()" onclick="setCategoryFilter('', event)">All</button>`;
-        categories.forEach(cat => {
-            filterHtml += `<button class="cat-chip ${activeCatFilter === cat ? 'active' : ''}" onmousedown="event.preventDefault()" onclick="setCategoryFilter('${escapeJsStr(cat)}', event)">${escapeHtmlAttr(cat)}</button>`;
-        });
-        filterHtml += `</div>`;
-    }
-    bar.dataset.filters = filterHtml;
-};
-
-// Remove Rate column from Item Catalog table
-renderInventoryCatalog = function() {
-    const container = document.getElementById('catalog-list-container');
-    if (!container) return;
-    const catalog = getNormalizedCatalog();
-    if (catalog.length === 0) {
-        container.innerHTML = `<div class="empty-state">No items in catalog.<br><br><button class="btn btn-green btn-sm" onclick="recoverCatalogFromBillHistory(false)">🔄 Recover from Bill History</button></div>`;
-        return;
-    }
-    let html = `<table class="h-table"><thead><tr><th>Item</th><th>Code</th><th>Action</th></tr></thead><tbody>`;
-    catalog.forEach((it) => {
-        html += `<tr>
-            <td><strong>${escapeHtmlAttr(it.name)}</strong>${it.category ? `<br><span style="font-size:10px;color:var(--text3)">${escapeHtmlAttr(it.category)}</span>` : ''}</td>
-            <td>${escapeHtmlAttr(it.code || '—')}</td>
-            <td><button class="btn btn-red btn-sm" onclick="deleteCatalogItem('${escapeJsStr(it.name)}')">🗑️</button></td>
-        </tr>`;
-    });
-    html += `</tbody></table>`;
-    container.innerHTML = html;
-};
-
-// Only remember a specific customer's own past rate (never pull generic catalog rate)
-getCustomerItemRate = function(custName, itemDesc) {
-    const descClean = (itemDesc || '').trim();
-    if (!descClean) return { rate: '', source: '' };
-    const descLower = descClean.toLowerCase();
-    const rateKey = sanitizeCustomerKey(descClean).toLowerCase();
-    const matchedCust = findMatchedCustomerKey(custName) || ((custName || '').trim() !== 'Walk-in Customer' ? (custName || '').trim() : null);
-
-    if (matchedCust) {
-        const cu = cloudCustomers[matchedCust];
-        if (cu && cu.customRates && cu.customRates[rateKey] !== undefined && cu.customRates[rateKey] !== '') {
-            return { rate: String(cu.customRates[rateKey]), source: 'customer' };
-        }
-        const custLower = matchedCust.toLowerCase();
-        for (let i = allBills.length - 1; i >= 0; i--) {
-            const b = allBills[i];
-            if (!b || !b.customer || b.customer.toLowerCase() !== custLower) continue;
-            if (!Array.isArray(b.items)) continue;
-            for (let j = b.items.length - 1; j >= 0; j--) {
-                const it = b.items[j];
-                if (it && (it.desc || '').trim().toLowerCase() === descLower) {
-                    const r = parseFloat(it.rate) || 0;
-                    if (r > 0) return { rate: String(r), source: 'customer' };
-                }
-            }
-        }
-    }
-    return { rate: '', source: '' };
-};
-
-// Single horizontal row above keyboard with NO rates displayed
-updateSuggestions = function(target) {
-    const bar = document.getElementById('suggestion-bar');
-    if (!bar) return;
-
-    const query = (target.value || '').trim().toLowerCase();
-    const isCustomerField = (target.id === 'customer-name' || target.id === 'slip-customer');
-
-    if (isCustomerField) {
-        bar.innerHTML = '';
-        const custNames = Object.keys(cloudCustomers || {});
-        const filtered = query
-            ? custNames.filter(n => n.toLowerCase().includes(query) || String(cloudCustomers[n]?.phone || '').includes(query))
-            : custNames;
-        if (filtered.length === 0) { bar.style.display = 'none'; return; }
-
-        filtered.slice(0, 25).forEach(name => {
-            const btn = document.createElement('button');
-            btn.className = 's-btn';
-            const baki = getCustomerTrueBalance(name);
-            btn.innerHTML = `<span>${escapeHtmlAttr(name)}</span>${baki > 0 ? `<small>Due: ${baki}</small>` : ''}`;
-            btn.onmousedown = (e) => e.preventDefault();
-            btn.onclick = () => {
-                target.value = name;
-                triggerCustomerAutoFill();
-                bar.style.display = 'none';
-                autoSaveState();
-            };
-            bar.appendChild(btn);
-        });
-        bar.scrollLeft = 0;
-        bar.style.display = 'flex';
-        v47PositionSuggestionBarAboveKeyboard();
-    } else {
-        bar.innerHTML = bar.dataset.filters || '';
-
-        let catItems = getNormalizedCatalog();
-        if (activeCatFilter) {
-            catItems = catItems.filter(it => it.category === activeCatFilter);
-        }
-
-        const filtered = query
-            ? catItems.filter(it => it.name.toLowerCase().includes(query) || (it.code && it.code.toLowerCase().includes(query)))
-            : catItems;
-
-        if (filtered.length === 0 && !activeCatFilter) { bar.style.display = 'none'; return; }
-
-        filtered.slice(0, 25).forEach(it => {
-            const btn = document.createElement('button');
-            btn.className = 's-btn';
-            btn.innerHTML = `<span>${escapeHtmlAttr(it.name)}</span>${it.code ? `<small>${escapeHtmlAttr(it.code)}</small>` : ''}`;
-            btn.onmousedown = (e) => e.preventDefault();
-            btn.onclick = () => {
-                target.value = it.name;
-                if (target.classList.contains('item-desc')) {
-                    const row = target.closest('tr');
-                    const rateInp = row ? row.querySelector('.rate') : null;
-                    if (rateInp) rateInp.dataset.manualRate = 'false';
-                    checkAndAutoFillRate(target, true);
-                }
-                if (target.classList.contains('poka-desc-inp')) syncPokaCountValue();
-                bar.style.display = 'none';
-                autoSaveState();
-            };
-            bar.appendChild(btn);
-        });
-        bar.scrollLeft = 0;
-        bar.style.display = 'flex';
-        v47PositionSuggestionBarAboveKeyboard();
-    }
-};
-
-const _v47BaseInjectUI = v47InjectUI;
-v47InjectUI = function() {
-    _v47BaseInjectUI();
-    v47ApplyCleanBarAndCatalogTweaks();
-};
-// ============================================================
-// v47.2: BLANK RATE BOXES + TAP-TO-FILL CUSTOMER RATE HINTS
-// ============================================================
-
-function v47FormatShortDate(isoStr) {
-    if (!isoStr || typeof isoStr !== 'string') return '';
-    const p = isoStr.split('-').map(Number);
-    if (p.length !== 3 || isNaN(p[0]) || isNaN(p[1]) || isNaN(p[2])) return isoStr;
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    return `${p[2]} ${months[p[1] - 1] || ''}`.trim();
-}
-
-function v47GetCustomerRateHistory(custName, itemDesc) {
-    const descClean = (itemDesc || '').trim();
-    const rawCust = (custName || '').trim();
-    if (!descClean || !rawCust || rawCust.toLowerCase() === 'walk-in customer') return [];
-
-    const descLower = descClean.toLowerCase();
-    const matchedCust = findMatchedCustomerKey(rawCust) || rawCust;
-    const custLower = matchedCust.toLowerCase();
-
-    const seenRates = new Set();
-    const history = [];
-
-    // Scan customer's past bills newest-first for this exact garment
-    for (let i = allBills.length - 1; i >= 0; i--) {
-        const b = allBills[i];
-        if (!b || !b.customer || b.customer.toLowerCase() !== custLower) continue;
-        if (!Array.isArray(b.items)) continue;
-        for (let j = b.items.length - 1; j >= 0; j--) {
-            const it = b.items[j];
-            if (it && (it.desc || '').trim().toLowerCase() === descLower) {
-                const rNum = Math.round(parseFloat(it.rate) || 0);
-                if (rNum > 0 && !seenRates.has(rNum)) {
-                    seenRates.add(rNum);
-                    history.push({
-                        rate: String(rNum),
-                        date: v47FormatShortDate(b.date || ''),
-                        inv: b.invoiceNum ? `#${b.invoiceNum}` : ''
-                    });
-                    if (history.length >= 4) return history;
-                }
-            }
-        }
-    }
-
-    // Fallback to customer's own saved customRates if no bill found (never catalog)
-    const cu = cloudCustomers[matchedCust];
-    const rateKey = sanitizeCustomerKey(descClean).toLowerCase();
-    if (history.length === 0 && cu && cu.customRates && cu.customRates[rateKey]) {
-        const rNum = Math.round(parseFloat(cu.customRates[rateKey]) || 0);
-        if (rNum > 0) history.push({ rate: String(rNum), date: '', inv: '' });
-    }
-
-    return history;
-}
-
-function v47UpdateRowRateHint(row) {
-    if (!row) return;
-    const desc = (row.querySelector('.item-desc')?.value || '').trim();
-    const rateInp = row.querySelector('.rate');
-    if (!rateInp) return;
-
-    const currentCust = (document.getElementById('customer-name')?.value || '').trim();
-    const history = v47GetCustomerRateHistory(currentCust, desc);
-
-    // Clear any stale auto-filled rate from older logic
-    if (rateInp.dataset.autoRate === 'true') {
-        rateInp.value = '';
-        rateInp.dataset.autoRate = 'false';
-        rateInp.style.color = '';
-        calc();
-    }
-
-    if (history.length > 0) {
-        const lastRate = history[0].rate;
-        rateInp.placeholder = lastRate.length <= 3 ? `Last:${lastRate}` : `L:${lastRate}`;
-        rateInp.classList.add('v47-has-rate-hint');
-    } else {
-        rateInp.placeholder = '0';
-        rateInp.classList.remove('v47-has-rate-hint');
-    }
-}
-
-function v47RefreshAllRateHints() {
-    document.querySelectorAll('#invoice-items tr').forEach(r => v47UpdateRowRateHint(r));
-}
-
-// Never auto-fill Rate; only fill item code and show customer's last rate as a hint
-checkAndAutoFillRate = function(inputElement) {
-    const row = inputElement ? inputElement.closest('tr') : null;
-    if (!row) return;
-    const desc = (inputElement.value || '').trim();
-    if (desc) {
-        const codeInp = row.querySelector('.item-code');
-        const catalog = getNormalizedCatalog();
-        const matched = catalog.find(c => c.name.toLowerCase() === desc.toLowerCase());
-        if (matched && matched.code && codeInp && !codeInp.value) {
-            codeInp.value = matched.code;
-        }
-    }
-    v47UpdateRowRateHint(row);
-};
-
-// Refresh hints whenever customer changes or is cleared
-const _v471TriggerAutoFill = triggerCustomerAutoFill;
-triggerCustomerAutoFill = function() {
-    _v471TriggerAutoFill();
-    v47RefreshAllRateHints();
-};
-
-// Include .rate inputs in the horizontal keyboard bar listeners
-initSuggestionBar = function() {
-    if (suggestionListenersBound) return;
-    const bar = document.getElementById('suggestion-bar');
-    if (!bar) return;
-    suggestionListenersBound = true;
-
-    const isSuggestInput = (el) => el && el.tagName === 'INPUT' && (
-        el.id === 'customer-name' || el.id === 'slip-customer' ||
-        el.classList.contains('item-desc') || el.classList.contains('poka-desc-inp') ||
-        el.classList.contains('rate')
-    );
-
-    document.addEventListener('focusin', (e) => {
-        if (isSuggestInput(e.target)) updateSuggestions(e.target);
-        else bar.style.display = 'none';
-    });
-    document.addEventListener('input', (e) => {
-        if (isSuggestInput(e.target)) updateSuggestions(e.target);
-    });
-    document.addEventListener('focusout', () => {
-        setTimeout(() => {
-            if (!document.activeElement || !isSuggestInput(document.activeElement)) {
-                bar.style.display = 'none';
-            }
-        }, 180);
-    });
-};
-
-// Show customer's previous rates as 1-tap pills when focusing the Rate field
-const _v471UpdateSuggestions = updateSuggestions;
-updateSuggestions = function(target) {
-    if (target && target.classList && target.classList.contains('rate')) {
-        const bar = document.getElementById('suggestion-bar');
-        if (!bar) return;
-        const row = target.closest('tr');
-        const desc = (row?.querySelector('.item-desc')?.value || '').trim();
-        const currentCust = (document.getElementById('customer-name')?.value || '').trim();
-        const history = v47GetCustomerRateHistory(currentCust, desc);
-
-        if (history.length === 0) {
-            bar.style.display = 'none';
-            return;
-        }
-
-        bar.innerHTML = `<span style="color:#94a3b8;font-size:0.72rem;font-weight:700;white-space:nowrap;flex:0 0 auto;padding-right:4px;">Last rates:</span>`;
-        history.forEach((entry, idx) => {
-            const btn = document.createElement('button');
-            btn.className = 's-btn';
-            if (idx === 0) {
-                btn.style.borderColor = '#34d399';
-                btn.style.background = 'rgba(16, 185, 129, 0.22)';
-            }
-            const meta = [entry.date, entry.inv].filter(Boolean).join(' • ');
-            btn.innerHTML = `<span style="color:${idx === 0 ? '#6ee7b7' : '#fff'};">${idx === 0 ? '★ ' : ''}Rs.${escapeHtmlAttr(entry.rate)}</span>${meta ? `<small>${escapeHtmlAttr(meta)}</small>` : ''}`;
-            btn.onmousedown = (e) => e.preventDefault();
-            btn.onclick = () => {
-                target.value = entry.rate;
-                manualRateOverride(target);
-                throttledAutoSave();
-                bar.style.display = 'none';
-            };
-            bar.appendChild(btn);
-        });
-
-        bar.scrollLeft = 0;
-        bar.style.display = 'flex';
-        v47PositionSuggestionBarAboveKeyboard();
-        return;
-    }
-
-    _v471UpdateSuggestions(target);
-};
-
-// Inject subtle green placeholder styling for returning-customer rate hints
-const _v471InjectUI = v47InjectUI;
-v47InjectUI = function() {
-    _v471InjectUI();
-    const navSub = document.getElementById('nav-sub');
-    if (navSub) navSub.innerText = 'Cloud Billing System v47.2';
-
-    if (!document.getElementById('v472-rate-hint-style')) {
-        const s = document.createElement('style');
-        s.id = 'v472-rate-hint-style';
-        s.textContent = `
-            .rate.v47-has-rate-hint::placeholder {
-                color: var(--green) !important;
-                opacity: 0.85 !important;
-                font-size: 0.72rem !important;
-                font-weight: 700 !important;
-            }
-        `;
-        document.head.appendChild(s);
-    }
 };
