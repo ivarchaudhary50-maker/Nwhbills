@@ -1370,3 +1370,209 @@ v47InjectUI = function() {
     _v47BaseInjectUI();
     v47ApplyCleanBarAndCatalogTweaks();
 };
+// ============================================================
+// v47.2: BLANK RATE BOXES + TAP-TO-FILL CUSTOMER RATE HINTS
+// ============================================================
+
+function v47FormatShortDate(isoStr) {
+    if (!isoStr || typeof isoStr !== 'string') return '';
+    const p = isoStr.split('-').map(Number);
+    if (p.length !== 3 || isNaN(p[0]) || isNaN(p[1]) || isNaN(p[2])) return isoStr;
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${p[2]} ${months[p[1] - 1] || ''}`.trim();
+}
+
+function v47GetCustomerRateHistory(custName, itemDesc) {
+    const descClean = (itemDesc || '').trim();
+    const rawCust = (custName || '').trim();
+    if (!descClean || !rawCust || rawCust.toLowerCase() === 'walk-in customer') return [];
+
+    const descLower = descClean.toLowerCase();
+    const matchedCust = findMatchedCustomerKey(rawCust) || rawCust;
+    const custLower = matchedCust.toLowerCase();
+
+    const seenRates = new Set();
+    const history = [];
+
+    // Scan customer's past bills newest-first for this exact garment
+    for (let i = allBills.length - 1; i >= 0; i--) {
+        const b = allBills[i];
+        if (!b || !b.customer || b.customer.toLowerCase() !== custLower) continue;
+        if (!Array.isArray(b.items)) continue;
+        for (let j = b.items.length - 1; j >= 0; j--) {
+            const it = b.items[j];
+            if (it && (it.desc || '').trim().toLowerCase() === descLower) {
+                const rNum = Math.round(parseFloat(it.rate) || 0);
+                if (rNum > 0 && !seenRates.has(rNum)) {
+                    seenRates.add(rNum);
+                    history.push({
+                        rate: String(rNum),
+                        date: v47FormatShortDate(b.date || ''),
+                        inv: b.invoiceNum ? `#${b.invoiceNum}` : ''
+                    });
+                    if (history.length >= 4) return history;
+                }
+            }
+        }
+    }
+
+    // Fallback to customer's own saved customRates if no bill found (never catalog)
+    const cu = cloudCustomers[matchedCust];
+    const rateKey = sanitizeCustomerKey(descClean).toLowerCase();
+    if (history.length === 0 && cu && cu.customRates && cu.customRates[rateKey]) {
+        const rNum = Math.round(parseFloat(cu.customRates[rateKey]) || 0);
+        if (rNum > 0) history.push({ rate: String(rNum), date: '', inv: '' });
+    }
+
+    return history;
+}
+
+function v47UpdateRowRateHint(row) {
+    if (!row) return;
+    const desc = (row.querySelector('.item-desc')?.value || '').trim();
+    const rateInp = row.querySelector('.rate');
+    if (!rateInp) return;
+
+    const currentCust = (document.getElementById('customer-name')?.value || '').trim();
+    const history = v47GetCustomerRateHistory(currentCust, desc);
+
+    // Clear any stale auto-filled rate from older logic
+    if (rateInp.dataset.autoRate === 'true') {
+        rateInp.value = '';
+        rateInp.dataset.autoRate = 'false';
+        rateInp.style.color = '';
+        calc();
+    }
+
+    if (history.length > 0) {
+        const lastRate = history[0].rate;
+        rateInp.placeholder = lastRate.length <= 3 ? `Last:${lastRate}` : `L:${lastRate}`;
+        rateInp.classList.add('v47-has-rate-hint');
+    } else {
+        rateInp.placeholder = '0';
+        rateInp.classList.remove('v47-has-rate-hint');
+    }
+}
+
+function v47RefreshAllRateHints() {
+    document.querySelectorAll('#invoice-items tr').forEach(r => v47UpdateRowRateHint(r));
+}
+
+// Never auto-fill Rate; only fill item code and show customer's last rate as a hint
+checkAndAutoFillRate = function(inputElement) {
+    const row = inputElement ? inputElement.closest('tr') : null;
+    if (!row) return;
+    const desc = (inputElement.value || '').trim();
+    if (desc) {
+        const codeInp = row.querySelector('.item-code');
+        const catalog = getNormalizedCatalog();
+        const matched = catalog.find(c => c.name.toLowerCase() === desc.toLowerCase());
+        if (matched && matched.code && codeInp && !codeInp.value) {
+            codeInp.value = matched.code;
+        }
+    }
+    v47UpdateRowRateHint(row);
+};
+
+// Refresh hints whenever customer changes or is cleared
+const _v471TriggerAutoFill = triggerCustomerAutoFill;
+triggerCustomerAutoFill = function() {
+    _v471TriggerAutoFill();
+    v47RefreshAllRateHints();
+};
+
+// Include .rate inputs in the horizontal keyboard bar listeners
+initSuggestionBar = function() {
+    if (suggestionListenersBound) return;
+    const bar = document.getElementById('suggestion-bar');
+    if (!bar) return;
+    suggestionListenersBound = true;
+
+    const isSuggestInput = (el) => el && el.tagName === 'INPUT' && (
+        el.id === 'customer-name' || el.id === 'slip-customer' ||
+        el.classList.contains('item-desc') || el.classList.contains('poka-desc-inp') ||
+        el.classList.contains('rate')
+    );
+
+    document.addEventListener('focusin', (e) => {
+        if (isSuggestInput(e.target)) updateSuggestions(e.target);
+        else bar.style.display = 'none';
+    });
+    document.addEventListener('input', (e) => {
+        if (isSuggestInput(e.target)) updateSuggestions(e.target);
+    });
+    document.addEventListener('focusout', () => {
+        setTimeout(() => {
+            if (!document.activeElement || !isSuggestInput(document.activeElement)) {
+                bar.style.display = 'none';
+            }
+        }, 180);
+    });
+};
+
+// Show customer's previous rates as 1-tap pills when focusing the Rate field
+const _v471UpdateSuggestions = updateSuggestions;
+updateSuggestions = function(target) {
+    if (target && target.classList && target.classList.contains('rate')) {
+        const bar = document.getElementById('suggestion-bar');
+        if (!bar) return;
+        const row = target.closest('tr');
+        const desc = (row?.querySelector('.item-desc')?.value || '').trim();
+        const currentCust = (document.getElementById('customer-name')?.value || '').trim();
+        const history = v47GetCustomerRateHistory(currentCust, desc);
+
+        if (history.length === 0) {
+            bar.style.display = 'none';
+            return;
+        }
+
+        bar.innerHTML = `<span style="color:#94a3b8;font-size:0.72rem;font-weight:700;white-space:nowrap;flex:0 0 auto;padding-right:4px;">Last rates:</span>`;
+        history.forEach((entry, idx) => {
+            const btn = document.createElement('button');
+            btn.className = 's-btn';
+            if (idx === 0) {
+                btn.style.borderColor = '#34d399';
+                btn.style.background = 'rgba(16, 185, 129, 0.22)';
+            }
+            const meta = [entry.date, entry.inv].filter(Boolean).join(' • ');
+            btn.innerHTML = `<span style="color:${idx === 0 ? '#6ee7b7' : '#fff'};">${idx === 0 ? '★ ' : ''}Rs.${escapeHtmlAttr(entry.rate)}</span>${meta ? `<small>${escapeHtmlAttr(meta)}</small>` : ''}`;
+            btn.onmousedown = (e) => e.preventDefault();
+            btn.onclick = () => {
+                target.value = entry.rate;
+                manualRateOverride(target);
+                throttledAutoSave();
+                bar.style.display = 'none';
+            };
+            bar.appendChild(btn);
+        });
+
+        bar.scrollLeft = 0;
+        bar.style.display = 'flex';
+        v47PositionSuggestionBarAboveKeyboard();
+        return;
+    }
+
+    _v471UpdateSuggestions(target);
+};
+
+// Inject subtle green placeholder styling for returning-customer rate hints
+const _v471InjectUI = v47InjectUI;
+v47InjectUI = function() {
+    _v471InjectUI();
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing System v47.2';
+
+    if (!document.getElementById('v472-rate-hint-style')) {
+        const s = document.createElement('style');
+        s.id = 'v472-rate-hint-style';
+        s.textContent = `
+            .rate.v47-has-rate-hint::placeholder {
+                color: var(--green) !important;
+                opacity: 0.85 !important;
+                font-size: 0.72rem !important;
+                font-weight: 700 !important;
+            }
+        `;
+        document.head.appendChild(s);
+    }
+};
