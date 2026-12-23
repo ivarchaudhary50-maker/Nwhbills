@@ -2089,3 +2089,774 @@ v47InjectUI = function() {
         `);
     }
 };
+// ============================================================
+// v47.6: PARK / HOLD MULTIPLE BILLS + ESTIMATE (KACHHA BILL) MODE
+// (Phone-only localStorage — never synced to Firebase)
+// ============================================================
+const V476_DRAFTS_KEY = 'rkp_parked_drafts_v476';
+const V476_DRAFT_SEQ_KEY = 'rkp_draft_seq_v476';
+const V476_EST_SEQ_KEY = 'rkp_est_seq_v476';
+
+let v476ActiveDraftId = null;
+let v476PreviewMode = 'final'; // 'final' | 'estimate'
+let v476EstShowBaki = false;
+let v476CurrentEstRef = '';
+let v476ToastTimer = null;
+
+function v476GetTodayStr() {
+    const d = new Date();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+function v476TimeAgo(ts) {
+    const diffSec = Math.max(0, Math.floor((Date.now() - (ts || Date.now())) / 1000));
+    if (diffSec < 60) return 'Just now';
+    const m = Math.floor(diffSec / 60);
+    if (m < 60) return `${m}m ago`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h ago`;
+    const d = Math.floor(h / 24);
+    if (d < 7) return `${d}d ago`;
+    const dt = new Date(ts);
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return `${dt.getDate()} ${months[dt.getMonth()] || ''}`.trim();
+}
+
+function v476ShowToast(msg, type = 'info', duration = 3200) {
+    let el = document.getElementById('v476-toast');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'v476-toast';
+        el.style.cssText = 'position:fixed;left:50%;bottom:74px;transform:translateX(-50%);z-index:10050;max-width:90vw;padding:10px 14px;border-radius:10px;color:#fff;font-size:0.8rem;font-weight:700;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,0.3);pointer-events:none;transition:opacity 0.2s ease;';
+        document.body.appendChild(el);
+    }
+    const bg = type === 'success' ? '#065f46' : (type === 'warn' ? '#92400e' : '#1e293b');
+    el.style.background = bg;
+    el.innerText = msg;
+    el.style.display = 'block';
+    el.style.opacity = '1';
+    if (v476ToastTimer) clearTimeout(v476ToastTimer);
+    v476ToastTimer = setTimeout(() => {
+        el.style.opacity = '0';
+        setTimeout(() => { el.style.display = 'none'; }, 220);
+    }, duration);
+}
+
+function v476GetDrafts() {
+    try {
+        const parsed = JSON.parse(safeGetLocal(V476_DRAFTS_KEY) || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+        return [];
+    }
+}
+
+function v476SaveDrafts(drafts) {
+    try {
+        localStorage.setItem(V476_DRAFTS_KEY, JSON.stringify(drafts || []));
+        return true;
+    } catch (e) {
+        alert('⚠️ Phone storage is full. Please delete a few old parked drafts and try again.');
+        return false;
+    }
+}
+
+function v476NextDraftLabel() {
+    const next = (parseInt(safeGetLocal(V476_DRAFT_SEQ_KEY) || '0', 10) || 0) + 1;
+    safeSetLocal(V476_DRAFT_SEQ_KEY, String(next));
+    return `Draft #${next}`;
+}
+
+function v476PeekNextEstRef() {
+    const next = (parseInt(safeGetLocal(V476_EST_SEQ_KEY) || '0', 10) || 0) + 1;
+    return `EST-${String(next).padStart(2, '0')}`;
+}
+
+function v476CommitEstRefSeq(ref) {
+    const m = /^EST-(\d+)$/.exec(String(ref || ''));
+    if (!m) return;
+    const num = parseInt(m[1], 10);
+    const cur = parseInt(safeGetLocal(V476_EST_SEQ_KEY) || '0', 10) || 0;
+    if (num > cur) safeSetLocal(V476_EST_SEQ_KEY, String(num));
+}
+
+// ============================================================
+// PARK / RESUME / DELETE DRAFTS
+// ============================================================
+function v476ParkCurrentForm({ silent = false, isEstimate = false, estRef = '', clearAfter = true } = {}) {
+    if (editBillKey) {
+        if (!silent) v476ShowToast('Finish or clear the edited bill before parking.', 'warn');
+        return null;
+    }
+    if (!hasRealFormContent()) {
+        if (!silent) v476ShowToast('Form is empty — nothing to park.', 'warn');
+        return null;
+    }
+
+    const data = extractPendingBillData();
+    data.customer = (document.getElementById('customer-name')?.value || '').trim();
+
+    const itemCount = (data.items || []).filter(it => {
+        const d = (it.desc || '').trim();
+        return (d && d.toLowerCase() !== 'item') || (parseFloat(it.qty) || 0) > 0;
+    }).length;
+    const totalAmount = parseInt(String(data.billAmount || '0').replace(/,/g, ''), 10) || 0;
+
+    const drafts = v476GetDrafts();
+    const existingIdx = v476ActiveDraftId ? drafts.findIndex(d => d && d.id === v476ActiveDraftId) : -1;
+    const now = Date.now();
+    let saved;
+
+    if (existingIdx >= 0) {
+        const prev = drafts[existingIdx];
+        const fallbackLabel = (prev.label && /^Draft #\d+$/.test(prev.label)) ? prev.label : v476NextDraftLabel();
+        saved = {
+            ...prev,
+            label: data.customer || fallbackLabel,
+            updatedAt: now,
+            isEstimate: Boolean(prev.isEstimate || isEstimate),
+            estRef: estRef || prev.estRef || '',
+            itemCount,
+            totalAmount,
+            data
+        };
+        drafts.splice(existingIdx, 1);
+        drafts.unshift(saved);
+    } else {
+        saved = {
+            id: 'dr_' + now + '_' + Math.random().toString(36).slice(2, 6),
+            label: data.customer || v476NextDraftLabel(),
+            createdAt: now,
+            updatedAt: now,
+            isEstimate: Boolean(isEstimate),
+            estRef: estRef || '',
+            itemCount,
+            totalAmount,
+            data
+        };
+        drafts.unshift(saved);
+    }
+
+    if (!v476SaveDrafts(drafts)) return null;
+    if (isEstimate && estRef) v476CommitEstRefSeq(estRef);
+
+    if (clearAfter) {
+        v476ActiveDraftId = null;
+        resetFormInputsSilently();
+        clearAutoSave();
+    } else {
+        v476ActiveDraftId = saved.id;
+    }
+
+    v476RenderParkedPill();
+    if (!silent) v476ShowToast(`⏸ Parked: ${saved.label}`, 'success');
+    return saved;
+}
+
+function v476ResumeDraft(id) {
+    if (v476ActiveDraftId === id) {
+        closeModal('v476-drafts-modal');
+        switchTab('invoice');
+        return;
+    }
+
+    const drafts = v476GetDrafts();
+    const draft = drafts.find(d => d && d.id === id);
+    if (!draft || !draft.data) {
+        v476ShowToast('Draft not found.', 'warn');
+        v476RenderDraftsModal();
+        return;
+    }
+
+    let swappedLabel = '';
+    if (editBillKey) {
+        if (!confirm('You are currently editing a saved invoice. Discard those edits and open this parked draft?')) {
+            return;
+        }
+    } else if (hasRealFormContent()) {
+        const parked = v476ParkCurrentForm({ silent: true, clearAfter: false });
+        if (!parked) return;
+        swappedLabel = parked.label;
+    }
+
+    resetFormInputsSilently();
+    isRestoringDraft = true;
+
+    const d = draft.data;
+    const custVal = (d.customer || '').trim();
+    const liveToday = v476GetTodayStr();
+
+    const setVal = (elId, val) => {
+        const el = document.getElementById(elId);
+        if (el) el.value = val;
+    };
+
+    setVal('customer-name', custVal);
+    setVal('customer-phone', d.phone || '');
+    setVal('customer-address', d.address || '');
+    setVal('vat-bill-no', d.vatBillNo || '');
+    setVal('transport-name', d.transportName || '');
+    setVal('bilti-no', d.biltiNo || '');
+    setVal('current-date-ad', liveToday);
+    updateBSDate();
+    setVal('cash-paid-date', liveToday);
+    setVal('transport-expense', parseFloat(d.transport) > 0 ? d.transport : '');
+    setVal('discount-amount', parseFloat(d.discount) > 0 ? d.discount : '');
+    setVal('cash-paid', parseFloat(d.paid) > 0 ? d.paid : '');
+
+    const itemsTbody = document.getElementById('invoice-items');
+    if (itemsTbody) {
+        itemsTbody.innerHTML = '';
+        if (Array.isArray(d.items) && d.items.length > 0) {
+            d.items.forEach(it => {
+                const desc = (it.desc || '').trim();
+                addRow(
+                    desc === 'Item' ? '' : desc,
+                    parseFloat(it.qty) > 0 ? it.qty : '',
+                    parseFloat(it.rate) > 0 ? it.rate : '',
+                    it.code || ''
+                );
+            });
+        } else {
+            addRow();
+        }
+    }
+
+    const notesContainer = document.getElementById('notes-container');
+    if (notesContainer) {
+        notesContainer.innerHTML = '';
+        if (Array.isArray(d.billNotes) && d.billNotes.length > 0) {
+            d.billNotes.forEach(n => addNoteRow(n.date || '', n.text || ''));
+        } else {
+            addNoteRow();
+        }
+    }
+
+    const pokaContainer = document.getElementById('poka-groups-container');
+    if (pokaContainer) {
+        pokaContainer.innerHTML = '';
+        if (Array.isArray(d.pokaDetails) && d.pokaDetails.length > 0) {
+            d.pokaDetails.forEach(g => addPokaGroup(g.items, g.vat || '', true));
+        } else {
+            addPokaGroup(null, '', true);
+            if (parseFloat(d.totalPoka) > 0) setVal('total-poka', d.totalPoka);
+        }
+    }
+
+    // Refresh live Purano Baki for existing customers
+    let bakiNotice = '';
+    const savedPrev = Math.round(parseFloat(d.prevBalance) || 0);
+    if (custVal && custVal.toLowerCase() !== 'walk-in customer') {
+        const matched = findMatchedCustomerKey(custVal);
+        if (matched) {
+            const cu = cloudCustomers[matched] || {};
+            if (!d.phone && cu.phone) setVal('customer-phone', cu.phone);
+            if (!d.address && cu.address) setVal('customer-address', cu.address);
+            const liveBaki = getCustomerTrueBalance(matched);
+            setVal('prev-balance', liveBaki);
+            if (liveBaki !== savedPrev) {
+                bakiNotice = `Purano Baki updated: NRS ${savedPrev.toLocaleString('en-IN')} → NRS ${liveBaki.toLocaleString('en-IN')}`;
+            }
+        } else {
+            setVal('prev-balance', savedPrev > 0 ? savedPrev : '');
+        }
+    } else {
+        setVal('prev-balance', savedPrev > 0 ? savedPrev : '');
+    }
+
+    if (typeof v47RefreshAllRateHints === 'function') v47RefreshAllRateHints();
+    calc();
+    isRestoringDraft = false;
+
+    v476ActiveDraftId = draft.id;
+    v476RenderParkedPill();
+    closeModal('v476-drafts-modal');
+    switchTab('invoice');
+
+    if (bakiNotice && swappedLabel) {
+        v476ShowToast(`Parked "${swappedLabel}". ${bakiNotice}`, 'warn', 5000);
+    } else if (bakiNotice) {
+        v476ShowToast(`ℹ️ ${bakiNotice}`, 'warn', 4500);
+    } else if (swappedLabel) {
+        v476ShowToast(`Resumed ${draft.label} (parked ${swappedLabel})`, 'success', 3500);
+    } else {
+        v476ShowToast(`Resumed: ${draft.label}`, 'success', 2500);
+    }
+}
+
+function v476DeleteDraft(id) {
+    const drafts = v476GetDrafts();
+    const target = drafts.find(d => d && d.id === id);
+    if (!target) return;
+    if (!confirm(`Delete parked draft "${target.label}"?`)) return;
+
+    const updated = drafts.filter(d => d && d.id !== id);
+    v476SaveDrafts(updated);
+    if (v476ActiveDraftId === id) v476ActiveDraftId = null;
+    v476RenderParkedPill();
+    v476RenderDraftsModal();
+    if (updated.length === 0) closeModal('v476-drafts-modal');
+}
+
+function v476RenderParkedPill() {
+    const bar = document.getElementById('v476-parked-bar');
+    if (!bar) return;
+    const drafts = v476GetDrafts();
+    if (drafts.length === 0) {
+        bar.style.display = 'none';
+        return;
+    }
+    const pill = document.getElementById('v476-parked-pill');
+    if (pill) pill.innerText = `⏸ Parked (${drafts.length})`;
+
+    const activeTag = document.getElementById('v476-active-draft-tag');
+    if (activeTag) {
+        const active = v476ActiveDraftId ? drafts.find(d => d && d.id === v476ActiveDraftId) : null;
+        if (active) {
+            activeTag.innerText = active.isEstimate
+                ? `● Draft: ${active.estRef || 'Estimate'}`
+                : '● Draft open';
+            activeTag.style.display = 'inline-block';
+        } else {
+            activeTag.style.display = 'none';
+        }
+    }
+    bar.style.display = 'flex';
+}
+
+function v476OpenDraftsModal() {
+    v476RenderDraftsModal();
+    document.getElementById('v476-drafts-modal').classList.add('open');
+}
+
+function v476RenderDraftsModal() {
+    const body = document.getElementById('v476-drafts-body');
+    if (!body) return;
+    const drafts = v476GetDrafts();
+    if (drafts.length === 0) {
+        body.innerHTML = '<div class="empty-state">No parked bills yet.</div>';
+        return;
+    }
+
+    body.innerHTML = drafts.map(d => {
+        const isActive = d.id === v476ActiveDraftId;
+        const count = d.itemCount || 0;
+        const amt = (parseInt(d.totalAmount, 10) || 0).toLocaleString('en-IN');
+        const ago = v476TimeAgo(d.updatedAt || d.createdAt);
+        const estBadge = d.isEstimate
+            ? `<span style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;font-size:0.65rem;font-weight:700;padding:1px 6px;border-radius:999px;margin-left:5px;">Estimate Sent${d.estRef ? ' • ' + escapeHtmlAttr(d.estRef) : ''}</span>`
+            : '';
+        const actBadge = isActive
+            ? `<span style="background:#dcfce7;color:#166534;font-size:0.65rem;font-weight:700;padding:1px 6px;border-radius:999px;margin-left:5px;">Active</span>`
+            : '';
+        return `
+            <div class="d-row" style="align-items:center;gap:8px;padding:10px 0;">
+                <div style="flex:1;min-width:0;">
+                    <div style="font-size:0.86rem;font-weight:700;display:flex;align-items:center;flex-wrap:wrap;gap:2px;">
+                        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtmlAttr(d.label || 'Draft')}</span>
+                        ${estBadge}${actBadge}
+                    </div>
+                    <div style="font-size:0.74rem;color:var(--text3);margin-top:2px;">
+                        ${count} item${count === 1 ? '' : 's'} • NRS ${amt} • ${escapeHtmlAttr(ago)}
+                    </div>
+                </div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                    <button class="btn ${isActive ? 'btn-ghost' : 'btn-primary'} btn-sm" onclick="v476ResumeDraft('${escapeJsStr(d.id)}')">${isActive ? 'Open' : 'Resume'}</button>
+                    <button class="btn btn-red btn-sm" onclick="v476DeleteDraft('${escapeJsStr(d.id)}')" title="Delete Draft">🗑️</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+// ============================================================
+// ESTIMATE (KACHHA BILL) PREVIEW & EXPORT
+// ============================================================
+function v476RenderEstimateHTML(bill, estRef, showBaki) {
+    let rowsHtml = '';
+    let computedItemsSub = 0;
+    (bill.items || []).forEach((it) => {
+        const amt = parseFloat(it.amount) || ((parseFloat(it.qty) || 0) * (parseFloat(it.rate) || 0));
+        computedItemsSub += amt;
+        rowsHtml += `<tr style="border-bottom: 1px solid #f1f5f9;">
+            <td style="padding: 8px 6px; font-size: 12.5px; color: #1e293b; font-weight: 500; width: 44%; word-break: break-word;">${escapeHtmlAttr(it.desc)}</td>
+            <td style="padding: 8px 4px; font-size: 12px; color: #64748b; text-align: center; width: 10%;">${escapeHtmlAttr(it.code || '—')}</td>
+            <td style="padding: 8px 4px; font-size: 12.5px; color: #1e293b; text-align: right; width: 13%;">${escapeHtmlAttr(it.qty)}</td>
+            <td style="padding: 8px 4px; font-size: 12.5px; color: #1e293b; text-align: right; width: 14%;">${escapeHtmlAttr(it.rate)}</td>
+            <td style="padding: 8px 6px; font-size: 12.5px; color: #0f172a; text-align: right; font-weight: 800; width: 19%;">${Math.round(amt).toLocaleString('en-IN')}</td>
+        </tr>`;
+    });
+
+    const bizName = document.getElementById('biz-name')?.innerText || 'Rabi Kapada Pasal';
+    const estTotal = parseInt(bill.billAmount || Math.round(computedItemsSub), 10);
+    const hasBakiRows = Boolean(showBaki);
+
+    const htmlString = `<div style="padding: 10px; width: 100%; overflow-x: auto; background: #e2e8f0; -webkit-overflow-scrolling: touch;">
+        <div id="actual-bill-to-render" style="width: 560px; min-width: 560px; min-height: 760px; display: flex; flex-direction: column; justify-content: space-between; background: #ffffff; color: #0f172a; font-family: 'Plus Jakarta Sans', Arial, sans-serif; padding: 32px 30px; margin: 0 auto; box-sizing: border-box; border-radius: 4px; border-top: 6px solid #d97706; box-shadow: 0 4px 15px rgba(0,0,0,0.08);">
+            <div>
+                <table style="width: 100%; border-bottom: 1.5px solid #fde68a; padding-bottom: 12px; margin-bottom: 18px;">
+                    <tr>
+                        <td style="vertical-align: top;">
+                            <h1 style="font-size: 22px; font-weight: 800; color: #0f172a; margin: 0; letter-spacing: -0.3px;">${escapeHtmlAttr(bizName)}</h1>
+                            <p style="font-size: 12px; color: #64748b; margin: 3px 0 0 0;">Wholesale Garment Manufacturer & Distributor</p>
+                        </td>
+                        <td style="vertical-align: top; text-align: right;">
+                            <span style="display:inline-block; background:#fef3c7; color:#92400e; border:1px solid #f59e0b; padding:3px 9px; border-radius:4px; font-size:11px; font-weight:800; letter-spacing:0.6px;">ESTIMATE / KACHHA BILL</span>
+                            <p style="font-size: 14px; font-weight: 800; color: #b45309; margin: 5px 0 0 0;">${escapeHtmlAttr(estRef || 'EST')}</p>
+                            <p style="font-size: 12px; color: #475569; margin: 2px 0 0 0;">${escapeHtmlAttr(bill.date)}</p>
+                            <p style="font-size: 11px; color: #64748b; margin: 1px 0 0 0;">${escapeHtmlAttr(bill.dateBS || '')}</p>
+                        </td>
+                    </tr>
+                </table>
+
+                <div style="background: #fffbeb; padding: 12px 14px; border-left: 4px solid #d97706; margin-bottom: 20px; border-radius: 4px; display:flex; justify-content:space-between; align-items:flex-start;">
+                    <div>
+                        <p style="font-size: 10px; font-weight: 700; color: #92400e; margin: 0 0 3px 0; text-transform: uppercase;">PREPARED FOR:</p>
+                        <p style="font-size: 15px; font-weight: 800; color: #0f172a; margin: 0;">${escapeHtmlAttr(bill.customer || 'Walk-in Customer')}</p>
+                        ${bill.address ? `<p style="font-size: 12px; color: #475569; margin: 2px 0 0 0;">${escapeHtmlAttr(bill.address)}</p>` : ''}
+                        ${bill.phone ? `<p style="font-size: 12px; color: #475569; margin: 2px 0 0 0;">📞 ${escapeHtmlAttr(bill.phone)}</p>` : ''}
+                    </div>
+                    ${bill.transportName ? `<div style="text-align:right;"><p style="font-size: 11.5px; font-weight: 700; color: #334155; margin: 0;">🚚 ${escapeHtmlAttr(bill.transportName)}</p></div>` : ''}
+                </div>
+
+                <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px; table-layout: fixed;">
+                    <thead><tr style="background: #334155; color: #ffffff;">
+                        <th style="padding: 8px 6px; font-size: 12px; font-weight: 700; text-align: left; width: 44%;">Description</th>
+                        <th style="padding: 8px 4px; font-size: 12px; font-weight: 700; text-align: center; width: 10%;">Code</th>
+                        <th style="padding: 8px 4px; font-size: 12px; font-weight: 700; text-align: right; width: 13%;">Qty</th>
+                        <th style="padding: 8px 4px; font-size: 12px; font-weight: 700; text-align: right; width: 14%;">Rate</th>
+                        <th style="padding: 8px 6px; font-size: 12px; font-weight: 700; text-align: right; width: 19%;">Total (NRS)</th>
+                    </tr></thead>
+                    <tbody>${rowsHtml}</tbody>
+                </table>
+
+                <table style="width: 100%; border-collapse: collapse; margin-top: 6px;">
+                    <tr>
+                        <td style="width: 44%; vertical-align: top; padding-right: 14px;">
+                            ${(bill.billNotes && bill.billNotes.length > 0) ? `
+                            <div style="padding: 10px 12px; background: #f8fafc; border-left: 3px solid #64748b; border-radius: 4px;">
+                                <p style="margin: 0 0 4px 0; font-size: 10px; font-weight: 700; color: #64748b; text-transform: uppercase;">NOTES:</p>
+                                ${bill.billNotes.map(n => `<p style="margin: 2px 0; font-size: 11.5px; color: #334155; font-family: monospace;">${escapeHtmlAttr(n.date ? n.date + ' ' : '')}${escapeHtmlAttr(n.text)}</p>`).join('')}
+                            </div>` : ''}
+                        </td>
+                        <td style="width: 56%; vertical-align: top;">
+                            <table style="width: 100%; border-collapse: collapse; font-size: 12.5px;">
+                                <tr>
+                                    <td style="padding: 4px 0; color: #475569;">Items Subtotal:</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 700; color: #0f172a;">NRS ${Math.round(computedItemsSub).toLocaleString('en-IN')}</td>
+                                </tr>
+                                ${parseFloat(bill.transport) > 0 ? `
+                                <tr>
+                                    <td style="padding: 4px 0; color: #475569;">Transport (+):</td>
+                                    <td style="padding: 4px 0; text-align: right; color: #0f172a;">NRS ${parseInt(bill.transport || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>` : ''}
+                                ${parseFloat(bill.discount) > 0 ? `
+                                <tr>
+                                    <td style="padding: 4px 0; color: #dc2626;">Discount (-):</td>
+                                    <td style="padding: 4px 0; text-align: right; color: #dc2626;">NRS ${parseInt(bill.discount || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>` : ''}
+                                ${parseFloat(bill.totalPoka) > 0 ? `
+                                <tr>
+                                    <td style="padding: 4px 0; font-weight: 700; color: #475569;">📦 Total Poka:</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 800; color: #334155;">${escapeHtmlAttr(bill.totalPoka)}</td>
+                                </tr>` : ''}
+                                <tr style="background: ${hasBakiRows ? '#f8fafc' : '#fef3c7'}; color: ${hasBakiRows ? '#0f172a' : '#92400e'}; font-size: ${hasBakiRows ? '12.5px' : '14px'}; font-weight: 800;">
+                                    <td style="padding: 7px 6px;">Estimated Order Total:</td>
+                                    <td style="padding: 7px 6px; text-align: right;">NRS ${estTotal.toLocaleString('en-IN')}</td>
+                                </tr>
+                                ${hasBakiRows ? `
+                                <tr>
+                                    <td style="padding: 5px 0 3px 0; color: #475569;">Purano Baki (+):</td>
+                                    <td style="padding: 5px 0 3px 0; text-align: right; color: #475569;">NRS ${parseInt(bill.prevBalance || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                                <tr style="background: #f1f5f9; color: #1e293b; font-weight: 700;">
+                                    <td style="padding: 6px 6px;">Approx. Grand Total:</td>
+                                    <td style="padding: 6px 6px; text-align: right;">NRS ${parseInt(bill.grandTotal || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>
+                                ${parseFloat(bill.paid) > 0 ? `
+                                <tr style="color: #059669;">
+                                    <td style="padding: 4px 0; font-weight: 600;">Advance / Paid (-):</td>
+                                    <td style="padding: 4px 0; text-align: right; font-weight: 700;">NRS ${parseInt(bill.paid || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>` : ''}
+                                <tr style="background: #fef3c7; color: #92400e; font-size: 14px; font-weight: 800;">
+                                    <td style="padding: 7px 6px;">Approx. Balance:</td>
+                                    <td style="padding: 7px 6px; text-align: right;">NRS ${parseInt(bill.remaining || 0, 10).toLocaleString('en-IN')}</td>
+                                </tr>` : ''}
+                            </table>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+
+            <div style="margin-top: 30px; padding: 10px 12px; background: #fffbeb; border: 1px dashed #f59e0b; border-radius: 6px; text-align: center; font-size: 11px; color: #92400e; line-height: 1.45;">
+                <strong>ESTIMATE / KACHHA BILL ONLY</strong> — This is not a final sales invoice or demand for payment.<br>
+                Quantities, rates, and totals are subject to confirmation before final billing.
+            </div>
+        </div>
+    </div>`;
+
+    const body = document.getElementById('preview-body');
+    if (body) body.innerHTML = htmlString;
+}
+
+function v476SyncPreviewModeBar() {
+    const bar = document.getElementById('v476-preview-mode-bar');
+    if (!bar) return;
+    if (v47PreviewReadOnlyBill || editBillKey || !pendingBill) {
+        bar.style.display = 'none';
+        return;
+    }
+    bar.style.display = 'flex';
+
+    const finalBtn = document.getElementById('v476-mode-final');
+    const estBtn = document.getElementById('v476-mode-est');
+    const bakiWrap = document.getElementById('v476-est-baki-wrap');
+    const bakiChk = document.getElementById('v476-est-baki-chk');
+
+    if (finalBtn && estBtn) {
+        if (v476PreviewMode === 'estimate') {
+            finalBtn.className = 'btn btn-ghost btn-sm';
+            finalBtn.style.cssText = 'flex:1;';
+            estBtn.className = 'btn btn-primary btn-sm';
+            estBtn.style.cssText = 'flex:1;background:#d97706;border-color:#d97706;color:#fff;';
+        } else {
+            finalBtn.className = 'btn btn-primary btn-sm';
+            finalBtn.style.cssText = 'flex:1;';
+            estBtn.className = 'btn btn-ghost btn-sm';
+            estBtn.style.cssText = 'flex:1;';
+        }
+    }
+    if (bakiWrap) bakiWrap.style.display = v476PreviewMode === 'estimate' ? 'flex' : 'none';
+    if (bakiChk) bakiChk.checked = v476EstShowBaki;
+}
+
+function v476SetPreviewMode(mode) {
+    if (!pendingBill || v47PreviewReadOnlyBill || editBillKey) return;
+    v476PreviewMode = mode === 'estimate' ? 'estimate' : 'final';
+
+    if (v476PreviewMode === 'estimate') {
+        if (!v476CurrentEstRef) {
+            const active = v476ActiveDraftId ? v476GetDrafts().find(d => d && d.id === v476ActiveDraftId) : null;
+            v476CurrentEstRef = (active && active.estRef) ? active.estRef : v476PeekNextEstRef();
+        }
+        v476RenderEstimateHTML(pendingBill, v476CurrentEstRef, v476EstShowBaki);
+        v47SetPreviewFooterMode('estimate');
+    } else {
+        generatePreviewHTML(pendingBill);
+        // Re-show v47.5 legacy balance gap warning in Final mode if applicable
+        if (typeof v47ComputeChainedBalance === 'function' && pendingBill.customer && pendingBill.customer !== 'Walk-in Customer') {
+            const custBills = getCustomerBillsChronological(pendingBill.customer);
+            if (custBills.length > 0) {
+                const chainedBefore = v47ComputeChainedBalance(pendingBill.customer);
+                const printedPrev = Math.round(parseFloat(pendingBill.prevBalance) || 0);
+                const diff = chainedBefore - printedPrev;
+                if (Math.abs(diff) > 0) {
+                    const previewBody = document.getElementById('preview-body');
+                    if (previewBody) {
+                        const warn = document.createElement('div');
+                        warn.style.cssText = 'background:#fef3c7;border:1.5px solid #f59e0b;color:#92400e;padding:10px 12px;margin:8px 10px 0 10px;border-radius:8px;font-size:0.78rem;line-height:1.45;';
+                        warn.innerHTML = `<strong>⚠️ Legacy Balance Gap Detected (NRS ${Math.abs(diff).toLocaleString('en-IN')})</strong><br>
+                            Old bills chain to <strong>NRS ${chainedBefore.toLocaleString('en-IN')}</strong>, but this invoice uses Purano Baki <strong>NRS ${printedPrev.toLocaleString('en-IN')}</strong>.<br>
+                            Saving will automatically lock the ledger to match this invoice (<strong>NRS ${parseInt(pendingBill.remaining || 0, 10).toLocaleString('en-IN')}</strong>). Cancel if you want to check their Statement first.`;
+                        previewBody.prepend(warn);
+                    }
+                }
+            }
+        }
+        v47SetPreviewFooterMode(false);
+    }
+    v476SyncPreviewModeBar();
+}
+
+function v476ToggleEstBaki(checked) {
+    v476EstShowBaki = Boolean(checked);
+    if (v476PreviewMode === 'estimate' && pendingBill) {
+        v476RenderEstimateHTML(pendingBill, v476CurrentEstRef, v476EstShowBaki);
+    }
+}
+
+function v476ExportEstimate(mode) {
+    if (!pendingBill || isExporting) return;
+    isExporting = true;
+
+    const ref = v476CurrentEstRef || v476PeekNextEstRef();
+    v476CurrentEstRef = ref;
+    const saved = v476ParkCurrentForm({ silent: true, isEstimate: true, estRef: ref, clearAfter: false });
+
+    const targetElement = document.getElementById('actual-bill-to-render');
+    const custLabel = pendingBill.customer || 'Customer';
+    const safeCust = custLabel.replace(/[^a-zA-Z0-9]/g, '_');
+
+    const done = () => {
+        isExporting = false;
+        if (saved) v476ShowToast(`✅ Estimate ${ref} saved to Parked Drafts`, 'success', 3500);
+    };
+
+    if (mode === 'png') {
+        downloadElementAsImage(targetElement, `Estimate-${ref}-${safeCust}.png`, done);
+    } else if (mode === 'pdf') {
+        downloadElementAsPDF(targetElement, `Estimate-${ref}-${safeCust}.pdf`, done);
+    } else if (mode === 'share') {
+        const estTotal = parseInt(pendingBill.billAmount || 0, 10).toLocaleString('en-IN');
+        let caption = `🏪 Rabi Kapada Pasal\n📝 Estimate / Kachha Bill (${ref})\n👤 ${custLabel}\n💵 Estimated Total: NRS ${estTotal}`;
+        if (v476EstShowBaki) {
+            caption += `\n🔴 Approx. Balance w/ Baki: NRS ${parseInt(pendingBill.remaining || 0, 10).toLocaleString('en-IN')}`;
+        }
+        caption += `\n(Estimate only — not a final invoice)`;
+        shareElementAsImageNative(targetElement, `Estimate-${ref}-${safeCust}.png`, caption, done);
+    } else {
+        isExporting = false;
+    }
+}
+
+// ============================================================
+// HOOK EXISTING LIFECYCLE FUNCTIONS
+// ============================================================
+const _v475SetPreviewFooterMode = v47SetPreviewFooterMode;
+v47SetPreviewFooterMode = function(mode) {
+    if (mode === 'estimate') {
+        const footer = document.querySelector('#preview-modal .modal-footer');
+        if (!footer) return;
+        footer.innerHTML = `
+            <div style="font-size:0.74rem;color:#b45309;font-weight:700;">
+                📝 Won't touch Baki or invoice # • Auto-parks draft
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-ghost" onclick="closeModal('preview-modal')">Close</button>
+                <button class="btn btn-green" onclick="v476ExportEstimate('share')">📤 Share WA</button>
+                <button class="btn btn-ghost" onclick="v476ExportEstimate('pdf')">📄 PDF</button>
+                <button class="btn btn-primary" style="background:#d97706;border-color:#d97706;color:#fff;" onclick="v476ExportEstimate('png')">🖼️ Save PNG</button>
+            </div>
+        `;
+        return;
+    }
+    _v475SetPreviewFooterMode(mode);
+};
+
+const _v475PreviewBill = previewBill;
+previewBill = function() {
+    v476PreviewMode = 'final';
+    v476EstShowBaki = false;
+    v476CurrentEstRef = '';
+    _v475PreviewBill();
+    v476SyncPreviewModeBar();
+};
+
+const _v475PreviewExistingBill = v47PreviewExistingBill;
+v47PreviewExistingBill = function(key) {
+    _v475PreviewExistingBill(key);
+    const bar = document.getElementById('v476-preview-mode-bar');
+    if (bar) bar.style.display = 'none';
+};
+
+const _v475ResetForm = resetFormInputsSilently;
+resetFormInputsSilently = function() {
+    v476ActiveDraftId = null;
+    _v475ResetForm();
+    v476RenderParkedPill();
+};
+
+const _v475LoadBillForEdit = loadBillForEdit;
+loadBillForEdit = function(key) {
+    v476ActiveDraftId = null;
+    _v475LoadBillForEdit(key);
+    v476RenderParkedPill();
+};
+
+const _v475CommitBill = commitPendingBillToDatabase;
+commitPendingBillToDatabase = function() {
+    if (!pendingBill) return;
+    const convertingDraftId = (!editBillKey && v476ActiveDraftId) ? v476ActiveDraftId : null;
+    _v475CommitBill();
+    if (convertingDraftId) {
+        const remaining = v476GetDrafts().filter(d => d && d.id !== convertingDraftId);
+        v476SaveDrafts(remaining);
+        v476ActiveDraftId = null;
+        v476RenderParkedPill();
+    }
+};
+
+// ============================================================
+// INJECT V47.6 UI & MODALS
+// ============================================================
+const _v475InjectUI = v47InjectUI;
+v47InjectUI = function() {
+    _v475InjectUI();
+    const navSub = document.getElementById('nav-sub');
+    if (navSub) navSub.innerText = 'Cloud Billing v47.6';
+
+    // 1. Parked (N) pill bar at top of New Invoice tab
+    const invoicePanel = document.getElementById('panel-invoice');
+    if (invoicePanel && !document.getElementById('v476-parked-bar')) {
+        const bar = document.createElement('div');
+        bar.id = 'v476-parked-bar';
+        bar.className = 'no-print';
+        bar.style.cssText = 'display:none;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;';
+        bar.innerHTML = `
+            <button id="v476-parked-pill" class="btn btn-sm" onclick="v476OpenDraftsModal()" style="background:#fef3c7;color:#92400e;border:1.5px solid #f59e0b;font-weight:800;border-radius:999px;padding:6px 14px;">⏸ Parked (0)</button>
+            <span id="v476-active-draft-tag" style="display:none;font-size:0.74rem;font-weight:700;color:#059669;background:#dcfce7;padding:4px 10px;border-radius:999px;">● Draft open</span>
+        `;
+        invoicePanel.prepend(bar);
+    }
+
+    // 2. Park button next to Clear / Preview
+    if (invoicePanel && !document.getElementById('v476-park-btn')) {
+        const previewBtn = invoicePanel.querySelector('button[onclick*="previewBill"]');
+        const clearBtn = invoicePanel.querySelector('button[onclick*="clearForm"]');
+        const anchor = previewBtn || clearBtn;
+        if (anchor) {
+            const parkBtn = document.createElement('button');
+            parkBtn.id = 'v476-park-btn';
+            parkBtn.type = 'button';
+            parkBtn.className = 'btn btn-ghost';
+            parkBtn.style.cssText = 'border-color:#f59e0b;color:#b45309;font-weight:700;';
+            parkBtn.innerText = '⏸ Park';
+            parkBtn.onclick = () => v476ParkCurrentForm();
+            if (previewBtn) previewBtn.insertAdjacentElement('beforebegin', parkBtn);
+            else clearBtn.insertAdjacentElement('afterend', parkBtn);
+        }
+    }
+
+    // 3. Final vs Estimate toggle bar inside Preview modal
+    const previewHeader = document.querySelector('#preview-modal .modal-header');
+    if (previewHeader && !document.getElementById('v476-preview-mode-bar')) {
+        const modeBar = document.createElement('div');
+        modeBar.id = 'v476-preview-mode-bar';
+        modeBar.className = 'no-print';
+        modeBar.style.cssText = 'display:none;flex-direction:column;gap:8px;padding:8px 14px;background:var(--surface2);border-bottom:1px solid var(--border);';
+        modeBar.innerHTML = `
+            <div style="display:flex;gap:6px;">
+                <button id="v476-mode-final" type="button" class="btn btn-primary btn-sm" style="flex:1;" onclick="v476SetPreviewMode('final')">📄 Final Invoice</button>
+                <button id="v476-mode-est" type="button" class="btn btn-ghost btn-sm" style="flex:1;" onclick="v476SetPreviewMode('estimate')">📝 Kachha / Estimate</button>
+            </div>
+            <label id="v476-est-baki-wrap" style="display:none;align-items:center;gap:6px;font-size:0.78rem;font-weight:600;color:var(--text2);cursor:pointer;">
+                <input type="checkbox" id="v476-est-baki-chk" onchange="v476ToggleEstBaki(this.checked)">
+                Show Purano Baki on estimate
+            </label>
+        `;
+        previewHeader.insertAdjacentElement('afterend', modeBar);
+    }
+
+    // 4. Parked Drafts modal
+    if (!document.getElementById('v476-drafts-modal')) {
+        document.body.insertAdjacentHTML('beforeend', `
+            <div class="modal-overlay" id="v476-drafts-modal" style="z-index:455;">
+              <div class="modal" style="max-width:440px;">
+                <div class="modal-header">
+                  <div class="modal-title">⏸ Parked Bills & Estimates</div>
+                  <button class="close-btn" onclick="closeModal('v476-drafts-modal')">✕</button>
+                </div>
+                <div class="modal-body" id="v476-drafts-body" style="max-height:60vh;overflow-y:auto;"></div>
+                <div class="modal-footer" style="justify-content:center;font-size:0.72rem;color:var(--text3);">
+                  Stored on this phone only. Clearing browser data removes drafts.
+                </div>
+              </div>
+            </div>
+        `);
+    }
+
+    v476RenderParkedPill();
+};
+
